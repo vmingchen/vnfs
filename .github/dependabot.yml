@@ -7,6 +7,7 @@ updates:
       - "/adapters/nfs4fs"
       - "/adapters/vfsi-python"
       - "/adapters/vsmb"
+      - "/adapters/vseaweedfs"
       - "/fuzz"
     schedule:
       interval: weekly
@@ -34,6 +35,11 @@ updates:
 
   - package-ecosystem: pip
     directory: "/adapters/vsmbfs"
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: "/adapters/vseaweedfs"
     schedule:
       interval: weekly
 

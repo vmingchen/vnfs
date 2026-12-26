@@ -418,3 +418,34 @@ def test_native_recovery_policy_reaches_both_network_backends(backend, reconnect
         if not reconnect:
             assert args[17] is None
     assert RecoveryClient.instances[-1].was_shutdown
+
+
+@pytest.mark.parametrize(
+    "operation,withdirs",
+    [("find", False), ("find", True), ("du", False), ("du", True), ("walk", False)],
+)
+def test_single_file_fallback_reuses_metadata(monkeypatch, operation, withdirs):
+    with _MemoryFileSystem(backend="memory", root="") as fs:
+        client = _MemoryClient.instances[-1]
+        expected = fs.info("/alpha")
+        client.calls.clear()
+
+        def not_directory(*args, **kwargs):
+            raise NotADirectoryError("/alpha")
+
+        if operation == "walk":
+            monkeypatch.setattr(fs, "_native_walk_tree", not_directory)
+            assert list(fs.walk("/alpha", topdown=False, detail=True)) == [
+                ("/alpha", {}, {"": expected})
+            ]
+        else:
+            monkeypatch.setattr(fs, "walk", lambda *args, **kwargs: iter(()))
+            if operation == "find":
+                assert fs.find("/alpha", detail=True, withdirs=withdirs) == {
+                    "/alpha": expected
+                }
+            else:
+                assert fs.du("/alpha", total=False, withdirs=withdirs) == {
+                    expected["name"]: 5
+                }
+        assert client.calls == [("stat_many", ["/alpha"])]

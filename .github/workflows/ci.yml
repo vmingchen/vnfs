@@ -98,20 +98,12 @@ jobs:
         run: |
           ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
           test ! -e /usr/include/ntirpc/rpc/rpc.h
-      - run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-workspace-crates: true
           cache-directories: target/native-tests
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Check the detached Python native crate
-        run: |
-          cargo fmt --manifest-path adapters/vfsi-python/Cargo.toml --check
-          cargo clippy --manifest-path adapters/vfsi-python/Cargo.toml --all-features --all-targets -- -D warnings
-          cargo fmt --manifest-path adapters/nfs4fs/Cargo.toml --check
-          cargo clippy --manifest-path adapters/nfs4fs/Cargo.toml --locked --all-targets -- -D warnings
-          cargo fmt --manifest-path adapters/vsmb/Cargo.toml --check
-          cargo clippy --manifest-path adapters/vsmb/Cargo.toml --all-targets -- -D warnings
+      - name: Check workspace and detached Rust adapters
+        run: ./scripts/test-ci-local.sh check
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - name: Verify docs.rs exposes the NFS client API
         run: |
@@ -518,12 +510,14 @@ jobs:
             adapters/vfsi-fsspec/python adapters/vfsi-fsspec/tests \
             adapters/nfs4fs/python adapters/nfs4fs/tests \
             adapters/vsmb/python adapters/vsmb/tests \
-            adapters/vsmbfs/python adapters/vsmbfs/tests
+            adapters/vsmbfs/python adapters/vsmbfs/tests \
+            adapters/vseaweedfs/python adapters/vseaweedfs/tests
           .typecheck-venv/bin/ruff check --config adapters/nfs4fs/pyproject.toml \
             adapters/vfsi-fsspec/python adapters/vfsi-fsspec/tests \
             adapters/nfs4fs/python adapters/nfs4fs/tests \
             adapters/vsmb/python adapters/vsmb/tests \
-            adapters/vsmbfs/python adapters/vsmbfs/tests
+            adapters/vsmbfs/python adapters/vsmbfs/tests \
+            adapters/vseaweedfs/python adapters/vseaweedfs/tests
           cd /tmp
           "$GITHUB_WORKSPACE/.typecheck-venv/bin/python" -m mypy --python-version 3.9 --strict \
             "$GITHUB_WORKSPACE/adapters/vfsi-fsspec/tests/typecheck_api.py"
@@ -553,6 +547,7 @@ jobs:
           for manifest in \
             Cargo.toml \
             adapters/nfs4fs/Cargo.toml \
+            adapters/vseaweedfs/Cargo.toml \
             adapters/vsmb/Cargo.toml \
             adapters/vfsi-python/Cargo.toml \
             fuzz/Cargo.toml; do
@@ -583,7 +578,7 @@ jobs:
           import pathlib
           import tomllib
 
-          local = {"nfs4fs", "vfsi-fsspec", "vsmb", "vsmbfs"}
+          local = {"nfs4fs", "vfsi-fsspec", "vseaweedfs", "vsmb", "vsmbfs"}
           out = pathlib.Path("/tmp/python-audit")
           out.mkdir(exist_ok=True)
           for package in sorted(local):

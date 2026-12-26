@@ -340,6 +340,8 @@ else:
 
 
 class RustRunnerTests(unittest.TestCase):
+    adapters = ("vfsi-python", "nfs4fs", "vsmb", "vseaweedfs")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -455,7 +457,7 @@ class RustRunnerTests(unittest.TestCase):
         for feature in ("vfsi-core/test-faults", "vfsi-sync/test-faults",
                         "vfsi-sync/test-support", "vfsi-posix/test-faults"):
             self.assertIn(feature, common)
-        for adapter in ("vfsi-python", "nfs4fs", "vsmb"):
+        for adapter in self.adapters:
             self.assertEqual(sum("--manifest-path adapters/" + adapter + "/Cargo.toml" in call
                                  and call.startswith("test ") for call in calls), 1)
         for command in ("-p vfsi-nfs --lib --all-features", "-p vfsi-smb --lib",
@@ -496,9 +498,15 @@ class RustRunnerTests(unittest.TestCase):
     def test_explicit_local_rust_dispatches_full_without_duplicate_fast_run(self):
         result = self.run_script("test-ci-local.sh", "fast", "rust")
         self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text().splitlines()
+        for adapter in self.adapters:
+            path = f"adapters/{adapter}/Cargo.toml"
+            self.assertIn(f"fmt --manifest-path {path} --check", calls)
+            self.assertIn(f"clippy --manifest-path {path} --locked --all-features "
+                          "--all-targets -- -D warnings", calls)
         self.assertIn("Running local CI job: rust", result.stdout)
         self.assertNotIn("Running local CI job: fast", result.stdout)
-        self.assert_full_coverage(self.log.read_text().splitlines())
+        self.assert_full_coverage(calls)
 
     def test_local_full_retains_python_and_both_live_backend_jobs(self):
         fixture = self.root / "scripts/test-vnfs-server.sh"

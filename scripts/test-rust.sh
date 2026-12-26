@@ -145,6 +145,6 @@ run cargo test -p vfsi-c --lib
 # Python extension crates are intentionally detached Cargo workspaces so their
 # maturin distributions retain independent lockfiles. Test them explicitly so
 # a successful root-workspace run cannot accidentally omit their Rust code.
-run cargo test --manifest-path adapters/vfsi-python/Cargo.toml --locked --all-features
-run cargo test --manifest-path adapters/nfs4fs/Cargo.toml --locked
-run cargo test --manifest-path adapters/vsmb/Cargo.toml --locked
+for adapter in vfsi-python nfs4fs vsmb vseaweedfs; do
+  run cargo test --manifest-path "adapters/$adapter/Cargo.toml" --locked --all-features
+done

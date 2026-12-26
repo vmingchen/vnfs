@@ -52,7 +52,8 @@ Choose the starting layer from the current boundaries:
   NFS/SMB protocol changes also need backend unit/fault and live integration tests.
 - Python behavior: affected adapter/shared-engine pytest targets, rebuilding the
   native extension when needed. The Rust adapter workspaces at
-  `adapters/vfsi-python`, `adapters/nfs4fs`, and `adapters/vsmb` are detached;
+  `adapters/vfsi-python`, `adapters/nfs4fs`, `adapters/vsmb`, and
+  `adapters/vseaweedfs` are detached;
   root `cargo test --workspace` omits them. The full Rust runner tests them
   explicitly.
 - C SDK changes: `vfsi-c` tests plus relevant header, ABI-v3, and optional-symbol

@@ -300,12 +300,12 @@ prepare_smb_python() {
 run_check() {
   cargo fmt --all --check
   cargo clippy --workspace --all-targets --all-features -- -D warnings
-  cargo fmt --manifest-path adapters/vfsi-python/Cargo.toml --check
-  cargo clippy --manifest-path adapters/vfsi-python/Cargo.toml --all-features --all-targets -- -D warnings
-  cargo fmt --manifest-path adapters/nfs4fs/Cargo.toml --check
-  cargo clippy --manifest-path adapters/nfs4fs/Cargo.toml --locked --all-targets -- -D warnings
-  cargo fmt --manifest-path adapters/vsmb/Cargo.toml --check
-  cargo clippy --manifest-path adapters/vsmb/Cargo.toml --locked --all-targets -- -D warnings
+  local adapter manifest
+  for adapter in vfsi-python nfs4fs vsmb vseaweedfs; do
+    manifest="adapters/$adapter/Cargo.toml"
+    cargo fmt --manifest-path "$manifest" --check
+    cargo clippy --manifest-path "$manifest" --locked --all-features --all-targets -- -D warnings
+  done
 }
 
 run_fast() { ./scripts/test-rust.sh --fast; }

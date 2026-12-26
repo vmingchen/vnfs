@@ -6,7 +6,8 @@ volume servers concurrently. Results preserve input order, including duplicates.
 
 This experimental Linux backend lives in the vNFS workspace. Add it as a
 path dependency, for example `vfsi-seaweedfs = { path = "../vnfs/crates/vfsi-seaweedfs" }`.
-It uses SeaweedFS's existing APIs and requires no NFS gateway or server patch.
+Reads use existing SeaweedFS APIs without an NFS gateway or server patch.
+Before enabling writes, check the [server requirements](#experimental-authenticated-writes).
 
 ```rust
 use vfsi_seaweedfs::{SeaweedFs, VfsiExt};
@@ -202,7 +203,8 @@ access control on the filer.
 For a disposable write test, configure `Tls::mutual` with a separate
 write-scoped filer token and an explicit volume allowlist, then call
 `tls.with_write_access()?` before passing it to the builder. Omit
-`.read_only()` only for this writer. Use a single filer with
+`.read_only()` only for this writer. Use a single filer that enforces `require_no_ttl` on
+both `AssignVolume` and `CreateEntry`, with
 `rename-noreplace`, enforced scoped RPCs and signed volume uploads
 (`jwt.signing.key`). Each upload needs both a volume token and an
 assignment proof. The server must enforce permissions for metadata
@@ -211,8 +213,8 @@ operations too. The client cannot verify the scope of its own token.
 Uploads and best-effort orphan cleanup use HTTPS without redirects.
 Use `replace` for atomic publication. A normal `write` may create or
 truncate a file before the first upload fails. See the mutation limits
-below before testing ambiguous failures. Keep the
-read-only pilot and Python adapter on separate read credentials.
+below before testing ambiguous failures. Keep read-only pilot credentials separate
+from writer credentials in both Rust and [Python](../../adapters/vseaweedfs/README.md#write-to-a-disposable-cluster).
 
 ### Enforcing read-only access
 

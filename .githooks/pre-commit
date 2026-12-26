@@ -8,8 +8,8 @@ set -e
 
 staged=$(git diff --cached --name-only)
 
-# Check the same four Python adapter trees as hosted CI.
-if printf '%s\n' "$staged" | grep -qE '^adapters/(vfsi-fsspec|nfs4fs|vsmb|vsmbfs)/(python|tests)/.*\.(py|pyi)$'; then
+# Check the same five Python adapter trees as hosted CI.
+if printf '%s\n' "$staged" | grep -qE '^adapters/(vfsi-fsspec|nfs4fs|vsmb|vsmbfs|vseaweedfs)/(python|tests)/.*\.(py|pyi)$'; then
     if [ -x .venv/bin/black ]; then
         black=".venv/bin/black"
     else
@@ -20,7 +20,8 @@ if printf '%s\n' "$staged" | grep -qE '^adapters/(vfsi-fsspec|nfs4fs|vsmb|vsmbfs
         adapters/vfsi-fsspec/python adapters/vfsi-fsspec/tests \
         adapters/nfs4fs/python adapters/nfs4fs/tests \
         adapters/vsmb/python adapters/vsmb/tests \
-        adapters/vsmbfs/python adapters/vsmbfs/tests
+        adapters/vsmbfs/python adapters/vsmbfs/tests \
+        adapters/vseaweedfs/python adapters/vseaweedfs/tests
 fi
 
 # Only run the Rust checks when Rust files are staged.

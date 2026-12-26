@@ -7877,21 +7877,18 @@ class VfsiFileSystem(AbstractFileSystem):
         except (FileNotFoundError, NotADirectoryError):
             return False
 
-    def isfile(self, path):
-        try:
-            return self.info(path)["type"] == "file"
-        except (FileNotFoundError, NotADirectoryError):
-            return False
-
-    def _directory_info(self, path):
+    def _info_of_type(self, path, *kinds):
         try:
             info = self.info(path)
         except (FileNotFoundError, NotADirectoryError):
             return None
-        return info if info["type"] == "directory" else None
+        return info if info["type"] in kinds else None
+
+    def isfile(self, path):
+        return self._info_of_type(path, "file") is not None
 
     def isdir(self, path):
-        return self._directory_info(path) is not None
+        return self._info_of_type(path, "directory") is not None
 
     def size(self, path):
         return self.info(path).get("size")
@@ -11923,7 +11920,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 if getattr(error, "errno", None) == errno.EFBIG:
                     raise
                 try:
-                    root_is_file = self.isfile(internal)
+                    info = self._info_of_type(internal, "file")
                 except OSError as probe_error:
                     if getattr(probe_error, "errno", None) == errno.EFBIG:
                         raise
@@ -11933,22 +11930,11 @@ class VfsiFileSystem(AbstractFileSystem):
                         on_error(probe_error)
                     tree = []
                 else:
-                    if root_is_file:
-                        try:
-                            info = self.info(internal)
-                        except OSError as probe_error:
-                            if getattr(probe_error, "errno", None) == errno.EFBIG:
-                                raise
-                            if on_error == "raise":
-                                raise
-                            if callable(on_error):
-                                on_error(probe_error)
-                            tree = []
-                        else:
-                            _WalkBudget(self, internal).account([info])
-                            files = {"": info} if detail else [""]
-                            yield internal, {} if detail else [], files
-                            return
+                    if info is not None:
+                        _WalkBudget(self, internal).account([info])
+                        files = {"": info} if detail else [""]
+                        yield internal, {} if detail else [], files
+                        return
                     elif on_error == "raise":
                         raise
                     else:
@@ -11991,7 +11977,7 @@ class VfsiFileSystem(AbstractFileSystem):
         root_depth = _depth(internal)
         out = {}
         if withdirs and internal != "":
-            info = self._directory_info(internal)
+            info = self._info_of_type(internal, "directory", "file")
             if info is not None:
                 out[internal] = info
         for _, dirs, files in self.walk(
@@ -12002,8 +11988,12 @@ class VfsiFileSystem(AbstractFileSystem):
                 if maxdepth is not None and _depth(full) > root_depth + maxdepth:
                     continue
                 out[full] = dict(info)
-        if not out and self.isfile(internal):
-            out[internal] = self.info(internal) if withdirs else {}
+        if (
+            not out
+            and not withdirs
+            and (info := self._info_of_type(internal, "file")) is not None
+        ):
+            out[internal] = info
         names = sorted(out)
         if not detail:
             return names
@@ -12015,7 +12005,7 @@ class VfsiFileSystem(AbstractFileSystem):
         max_entry_depth = None if maxdepth is None else root_depth + maxdepth
         sizes = {}
         if withdirs:
-            info = self._directory_info(internal)
+            info = self._info_of_type(internal, "directory", "file")
             if info is not None:
                 sizes[info["name"]] = info.get("size") or 0
         for _, dirs, files in self.walk(
@@ -12025,8 +12015,11 @@ class VfsiFileSystem(AbstractFileSystem):
                 entry = self._checked_strip_protocol(info["name"])
                 if max_entry_depth is None or _depth(entry) <= max_entry_depth:
                     sizes[info["name"]] = info.get("size") or 0
-        if not sizes and self.isfile(internal):
-            info = self.info(internal)
+        if (
+            not sizes
+            and not withdirs
+            and (info := self._info_of_type(internal, "file")) is not None
+        ):
             sizes[info["name"]] = info.get("size") or 0
         if total:
             return sum(sizes.values())
