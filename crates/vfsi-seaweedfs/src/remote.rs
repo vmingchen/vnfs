@@ -441,13 +441,17 @@ pub(crate) fn split(path: &str) -> IoResult<(String, String)> {
     Ok((if d.is_empty() { "/" } else { d }.into(), n.into()))
 }
 pub(crate) fn fid(c: &FileChunk) -> IoResult<String> {
-    if c.file_id.len() > 35 {
+    file_id(&c.file_id, c.fid.as_ref())
+}
+
+pub(super) fn file_id(text: &str, structured: Option<&pb::FileId>) -> IoResult<String> {
+    if text.len() > 35 {
         return Err(ErrorKind::InvalidData.into());
     }
-    let id = if !c.file_id.is_empty() {
-        c.file_id.clone()
+    let id = if !text.is_empty() {
+        text.to_owned()
     } else {
-        let f = c.fid.as_ref().ok_or(ErrorKind::InvalidData)?;
+        let f = structured.ok_or(ErrorKind::InvalidData)?;
         let width = (64 - f.file_key.leading_zeros() as usize).div_ceil(8) * 2;
         format!("{},{:0width$x}{:08x}", f.volume_id, f.file_key, f.cookie)
     };

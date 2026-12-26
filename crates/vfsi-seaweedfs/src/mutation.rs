@@ -60,6 +60,22 @@ fn rpc_error(s: tonic::Status) -> OpError {
     }
 }
 
+impl Driver {
+    // Bound the complete unary call, including body and trailers. Once polled,
+    // the request may have committed even if no final response arrived.
+    fn mutation<T>(
+        &self,
+        rpc: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+        timeout: std::time::Duration,
+    ) -> OpResult<T> {
+        self.run(async { Ok(tokio::time::timeout(timeout, rpc).await) })
+            .map_err(OpError::not_attempted)?
+            .map_err(|_| unknown(ErrorKind::TimedOut.into()))?
+            .map(tonic::Response::into_inner)
+            .map_err(rpc_error)
+    }
+}
+
 fn existing(old: IoResult<Object>) -> IoResult<Option<Object>> {
     match old {
         Ok(o) => Ok(Some(o)),
@@ -69,12 +85,37 @@ fn existing(old: IoResult<Object>) -> IoResult<Option<Object>> {
 }
 
 // Create events and lookups may use different protobuf encodings for a FID.
+// The optional source ID can be absent in both representations.
+fn same_source(x: &pb::FileChunk, y: &pb::FileChunk) -> bool {
+    if x.source_fid == y.source_fid && x.source_file_id == y.source_file_id {
+        return true;
+    }
+    let source = |c: &pb::FileChunk| remote::file_id(&c.source_file_id, c.source_fid.as_ref());
+    matches!((source(x), source(y)), (Ok(a), Ok(b)) if a == b)
+}
+
 fn same_version(a: &Entry, b: &Entry) -> bool {
-    a.attributes == b.attributes
+    // Renames can change the basename and filer commit timestamp. Neither
+    // authorizes adopting unrelated metadata or a new chunk interpretation.
+    a.is_directory == b.is_directory
+        && a.extended == b.extended
+        && a.hard_link_id == b.hard_link_id
+        && a.hard_link_counter == b.hard_link_counter
+        && a.remote_entry == b.remote_entry
+        && a.quota == b.quota
+        && a.worm_enforced_at_ts_ns == b.worm_enforced_at_ts_ns
+        && a.attributes == b.attributes
         && a.content == b.content
         && a.chunks.len() == b.chunks.len()
         && a.chunks.iter().zip(&b.chunks).all(|(x, y)| {
-            x.offset == y.offset
+            x.cipher_key == y.cipher_key
+                && x.is_compressed == y.is_compressed
+                && x.is_chunk_manifest == y.is_chunk_manifest
+                && x.sse_type == y.sse_type
+                && x.sse_metadata == y.sse_metadata
+                && x.e_tag == y.e_tag
+                && same_source(x, y)
+                && x.offset == y.offset
                 && x.size == y.size
                 && x.modified_ts_ns == y.modified_ts_ns
                 && matches!((remote::fid(x), remote::fid(y)), (Ok(l),Ok(r)) if l==r)
@@ -137,8 +178,36 @@ impl SeaweedFs {
     /// Capture the current file (or its absence) before staging a replacement.
     /// Exclusive creation fails if a name already exists. No remote stage is created.
     pub fn snapshot_for_write(&self, path: &Path, exclusive: bool) -> IoResult<WriteSnapshot> {
+        self.capture(path, exclusive).map(|(guard, _)| guard)
+    }
+
+    /// Capture a conditional write guard and the exact prefix to append to.
+    /// A missing file has an empty prefix. An existing file must fit within
+    /// both the read policy and the 64 MiB publication limit.
+    pub fn snapshot_for_append(&self, path: &Path) -> IoResult<(WriteSnapshot, Vec<u8>)> {
+        let (guard, object) = self.capture(path, false)?;
+        let prefix = if let Some(object) = object {
+            let len = size(&object.entry);
+            if len > MAX_WRITE {
+                return Err(ErrorKind::FileTooLarge.into());
+            }
+            let data = self
+                .driver
+                .run(self.remote.read(&object, 0, len as usize))?;
+            if data.len() as u64 != len {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            data
+        } else {
+            Vec::new()
+        };
+        Ok((guard, prefix))
+    }
+
+    fn capture(&self, path: &Path, exclusive: bool) -> IoResult<(WriteSnapshot, Option<Object>)> {
         let path = self.mutable_path(path)?;
-        let expected = existing(self.driver.run(self.remote.object(&path)))?.map(|o| o.entry);
+        let object = existing(self.driver.run(self.remote.object(&path)))?;
+        let expected = object.as_ref().map(|o| o.entry.clone());
         if let Some(entry) = &expected {
             if exclusive {
                 return Err(ErrorKind::AlreadyExists.into());
@@ -146,7 +215,7 @@ impl SeaweedFs {
             self.remote.check_read(entry)?;
             mutable_entry(entry)?;
         }
-        Ok(WriteSnapshot { path, expected })
+        Ok((WriteSnapshot { path, expected }, object))
     }
 
     /// Publish up to 64 MiB only if the captured entry still matches.
@@ -430,18 +499,10 @@ impl SeaweedFs {
         };
         self.invalidate();
         metrics::count(&self.remote.metrics, |c| &c.publications);
-        let response = self
-            .driver
-            .run(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    self.remote.filer.clone().create_entry(req),
-                )
-                .await
-                .map_err(|_| ErrorKind::TimedOut.into())
-            })
-            .map_err(unknown)
-            .and_then(|reply| reply.map(tonic::Response::into_inner).map_err(rpc_error));
+        let response = self.driver.mutation(
+            self.remote.filer.clone().create_entry(req),
+            self.remote.policy.metadata_timeout,
+        );
         if let Some(kind) = rejected_publication(&response) {
             if kind == ErrorKind::WouldBlock {
                 metrics::count(&self.remote.metrics, |c| &c.publication_conflicts);
@@ -613,7 +674,7 @@ impl SeaweedFs {
             }
             (
                 Some(h.object.clone()),
-                h.offset,
+                Some(h.offset),
                 h.flags & libc::O_APPEND != 0,
             )
         } else {
@@ -621,9 +682,15 @@ impl SeaweedFs {
             if old.is_none() && !w.creates() {
                 return Err(failed(ErrorKind::NotFound.into()));
             }
-            (old, 0, false)
+            (old, None, false)
         };
-        let end = old.as_ref().map_or(0, |o| size(&o.entry));
+        // Creation and truncation are open policies for paths only.
+        let truncate = cur.is_none() && w.truncates();
+        let end = if truncate {
+            0
+        } else {
+            old.as_ref().map_or(0, |o| size(&o.entry))
+        };
         if let Some(o) = &old {
             self.remote.check_read(&o.entry).map_err(failed)?;
         }
@@ -632,8 +699,8 @@ impl SeaweedFs {
         } else {
             backend::offset(w.offset(), cur, end).map_err(failed)?
         };
-        if !w.data().is_empty() || w.truncates() || old.is_none() {
-            self.overwrite(&path, old.as_ref(), 0o644, at, w.data(), w.truncates())?;
+        if !w.data().is_empty() || truncate || old.is_none() {
+            self.overwrite(&path, old.as_ref(), 0o644, at, w.data(), truncate)?;
         }
         if w.offset() == VfOffset::Cur
             && let Some(fd) = f.fd()
@@ -697,12 +764,10 @@ impl SeaweedFs {
             ..Default::default()
         };
         self.invalidate();
-        let reply = self
-            .driver
-            .run(async { Ok(self.remote.filer.clone().delete_entry(req).await) })
-            .map_err(OpError::not_attempted)?
-            .map_err(rpc_error)?
-            .into_inner();
+        let reply = self.driver.mutation(
+            self.remote.filer.clone().delete_entry(req),
+            self.remote.policy.metadata_timeout,
+        )?;
         if !reply.error.is_empty() {
             return Err(failed(server_error(&reply.error)));
         }
@@ -735,10 +800,10 @@ impl SeaweedFs {
             ..Default::default()
         };
         self.invalidate();
-        self.driver
-            .run(async { Ok(self.remote.filer.clone().atomic_rename_entry(req).await) })
-            .map_err(OpError::not_attempted)?
-            .map_err(rpc_error)?;
+        self.driver.mutation(
+            self.remote.filer.clone().atomic_rename_entry(req),
+            self.remote.policy.metadata_timeout,
+        )?;
         for h in self.handles.values_mut() {
             if let Some(p) = &h.path {
                 if let Ok(rest) = Path::new(p).strip_prefix(&src) {
@@ -768,6 +833,44 @@ impl SeaweedFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stalled_mutations_have_unknown_outcomes() {
+        let err = Driver::new()
+            .unwrap()
+            .mutation::<()>(std::future::pending(), std::time::Duration::from_millis(1))
+            .unwrap_err();
+        assert_eq!(err.state(), vfsi_core::FailureState::Unknown);
+        assert_eq!(err.cause().kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn refreshed_handles_reject_metadata_or_encoding_changes() {
+        let mut entry = Entry {
+            chunks: vec![pb::FileChunk {
+                file_id: "1,0100000000".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut changed = entry.clone();
+        changed.chunks[0].file_id.clear();
+        changed.chunks[0].fid = Some(pb::FileId {
+            volume_id: 1,
+            file_key: 1,
+            cookie: 0,
+        });
+        assert!(same_version(&entry, &changed));
+        entry.chunks[0].source_file_id = "1,0100000000".into();
+        assert!(!same_version(&entry, &changed));
+        changed.chunks[0].source_fid = changed.chunks[0].fid;
+        assert!(same_version(&entry, &changed));
+        changed.chunks[0].is_compressed = true;
+        assert!(!same_version(&entry, &changed));
+        let mut changed = entry.clone();
+        changed.extended.insert("test".into(), vec![1]);
+        assert!(!same_version(&entry, &changed));
+    }
+
     #[test]
     fn validate_retained_chunks_before_upload() {
         let mut entry = Entry {

@@ -641,7 +641,7 @@ fn execute<'a, F: Vfsi + ?Sized>(
         }
         return Ok(results);
     }
-    if !strict && results.iter().all(Result::is_err) {
+    if !strict && !results.is_empty() && results.iter().all(Result::is_err) {
         return Ok(results);
     }
     if budget.mode.is_merge() && entries.is_empty() && budget.root_attrs.is_none() {

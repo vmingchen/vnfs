@@ -32,7 +32,9 @@ class _StagedWrite:
     def __init__(self, fs, path, mode):
         self.client = fs._client
         self.path = fs._native_path(path)
-        self.snapshot = self.client.seaweed_snapshot(self.path, "x" in mode)
+        self.snapshot, self.prefix = self.client.seaweed_snapshot(
+            self.path, "x" in mode, "a" in mode
+        )
 
     def prepare(self, spool):
         self.size = spool.seek(0, os.SEEK_END)
@@ -62,7 +64,7 @@ class SeaweedFileSystem(VfsiFileSystem):
     _supported_backends = frozenset({"seaweedfs"})
     cachable = False
 
-    def _stage_local_write(self, path, mode):
+    def _stage_snapshot_write(self, path, mode):
         return _StagedWrite(self, path, mode)
 
     def _transaction_entry_keys(self, paths):
@@ -122,7 +124,7 @@ class SeaweedFileSystem(VfsiFileSystem):
         **kwargs,
     ):
         if not hasattr(VfsiFileSystem, "_backend_options") or (
-            writable and not hasattr(VfsiFileSystem, "_stage_local_write")
+            writable and not hasattr(VfsiFileSystem, "_stage_snapshot_write")
         ):
             raise ImportError("install vfsi-fsspec from the same source checkout")
         allowed = {

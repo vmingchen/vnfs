@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import time
 
-from support import DEPENDENCIES, validate
+from support import DEPENDENCIES, unique, validate
 
 PHASES = (
     ("shadow", 0, 24),
@@ -153,11 +153,6 @@ def audit(matrix, record, candidate, now):
             "service limit exceeded",
         )
     return PHASES[len(phases)][0] if len(phases) < len(PHASES) else "monitor"
-
-
-def unique(pairs):
-    require(len(pairs) == len(dict(pairs)), "duplicate JSON key")
-    return dict(pairs)
 
 
 def main():

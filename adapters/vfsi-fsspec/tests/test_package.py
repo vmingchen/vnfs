@@ -449,3 +449,18 @@ def test_single_file_fallback_reuses_metadata(monkeypatch, operation, withdirs):
                     expected["name"]: 5
                 }
         assert client.calls == [("stat_many", ["/alpha"])]
+
+
+@pytest.mark.parametrize("offset,payload", [(0, b"x" * 32), (1 << 20, b"x")])
+def test_write_spool_rolls_before_allocating_large_buffers(offset, payload):
+    from vfsi_fsspec._fs import _WriteSpool
+
+    with _WriteSpool(16) as spool:
+        spool.write(b"old")
+        original = spool._file
+        spool.seek(offset)
+        assert spool.write(payload) == len(payload)
+        assert original.getvalue() == b"old"
+        assert spool.tell() == offset + len(payload)
+        spool.seek(max(0, offset - 1))
+        assert spool.read() == (b"\0" if offset else b"") + payload

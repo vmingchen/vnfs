@@ -1892,7 +1892,7 @@ class ReleaseCiGateTests(unittest.TestCase):
     script = Path(__file__).resolve().parents[1] / "ci/verify-ci-run.sh"
     tag = "nfs4fs-v0.3.19"
 
-    def run_gate(self, replies, *, event="push"):
+    def run_gate(self, replies, *, event="push", ref_type="tag"):
         with tempfile.TemporaryDirectory() as temp:
             fixture = Path(temp)
             gh = fixture / "gh"
@@ -1914,7 +1914,7 @@ class ReleaseCiGateTests(unittest.TestCase):
             count = fixture / "queries"
             env = dict(os.environ, PATH=f"{fixture}:{os.environ['PATH']}",
                        GH_TOKEN="fixture", GITHUB_EVENT_NAME=event,
-                       GITHUB_REF_TYPE="tag", GITHUB_REF_NAME=self.tag,
+                       GITHUB_REF_TYPE=ref_type, GITHUB_REF_NAME=self.tag if ref_type == "tag" else "main",
                        QUERY_COUNT=str(count), CI_REPLIES=json.dumps(replies))
             result = subprocess.run(
                 ["bash", str(self.script), "CI", "a" * 40, "10"],
@@ -1964,9 +1964,17 @@ class ReleaseCiGateTests(unittest.TestCase):
                 self.assertIn("did not succeed", result.stderr)
                 self.assertEqual(queries, 1)
 
+    def test_manual_tag_release_requires_its_own_push_ci(self):
+        result, queries = self.run_gate([
+            [self.row("main", "success"), self.row(self.tag, "failure")],
+        ], event="workflow_dispatch")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("did not succeed", result.stderr)
+        self.assertEqual(queries, 1)
+
     def test_manual_release_retains_terminal_failure(self):
         result, queries = self.run_gate([[self.row("main", "failure")]],
-                                        event="workflow_dispatch")
+                                        event="workflow_dispatch", ref_type="branch")
         self.assertEqual(result.returncode, 1)
         self.assertIn("did not succeed", result.stderr)
         self.assertEqual(queries, 1)

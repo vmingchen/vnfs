@@ -99,10 +99,10 @@ with SeaweedFileSystem(
 Ordinary writes can create or truncate the destination before the data
 arrives. Use a transaction for conditional publication of individual files.
 Each staged writer captures the original entry at open and publishes only
-if it still matches. Use `xb` to require absence. Append stages the existing
-contents too. Allow one writer per path and at most 64 MiB per staged file.
+if it still matches. Use `xb` to require absence. Append reads the prefix from that same
+snapshot, without reopening the destination. Allow one writer per path and at most 64 MiB per staged file.
 Use private temporary storage for plaintext spools and budget memory for
-the complete file at publication.
+the complete file at publication and the existing prefix at append open.
 
 Aborting the transaction body discards staged bytes. Commit publishes
 files in order. Earlier successes remain visible if a later file fails.

@@ -996,3 +996,75 @@ fn copy_windows_publish_once_and_preserve_sparse_prefix() -> Result {
     admin.remove_tree(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn native_write_offsets_and_path_only_truncation() -> Result {
+    use vfsi_sync::{FileOperand, VfOffset, WriteOp, backend::HandleBackend};
+    let (fs, root) = fixture("native-flags");
+    let name = format!("{root}/data");
+    fs.write(&name, b"abc")?;
+    let mut backend = SeaweedFs::connect(std::env::var("VFSI_SEAWEEDFS")?)?
+        .into_inner()
+        .ok()
+        .unwrap();
+    let fd = backend.open_impl(&OpenOp::new(&name, OpenFlags::WRITE))?;
+    backend.write_impl(WriteOp::at(&fd, 1, b"Z".as_slice()).with_truncate())?;
+    backend.close_impl(&fd)?;
+    assert_eq!(fs.read(&name)?, b"aZc");
+    let path = FileOperand::from_path_buf(name.clone().into());
+    let result =
+        backend.write_impl(WriteOp::new(&path, VfOffset::End, b"X".as_slice()).with_truncate())?;
+    assert_eq!(result.offset, 0);
+    assert_eq!(fs.read(&name)?, b"X");
+    assert!(
+        backend
+            .write_impl(WriteOp::new(&path, VfOffset::Cur, b"Y".as_slice()).with_truncate())
+            .is_err()
+    );
+    assert_eq!(fs.read(&name)?, b"X");
+    fs.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn append_snapshot_binds_the_prefix_to_publication() -> Result {
+    let (fs, root) = fixture("append-snapshot");
+    let path = std::path::Path::new(&root).join("file");
+    let mut writer = SeaweedFs::connect(std::env::var("VFSI_SEAWEEDFS")?)?
+        .into_inner()
+        .ok()
+        .unwrap();
+    let (absent, prefix) = writer.snapshot_for_append(&path)?;
+    assert!(prefix.is_empty());
+    fs.write(&path, b"original")?;
+    assert_eq!(
+        writer
+            .publish_snapshot(&path, absent, b"new")
+            .unwrap_err()
+            .cause()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    let (present, mut prefix) = writer.snapshot_for_append(&path)?;
+    fs.write(&path, b"concurrent")?;
+    assert_eq!(prefix, b"original");
+    prefix.extend_from_slice(b" tail");
+    assert_eq!(
+        writer
+            .publish_snapshot(&path, present, &prefix)
+            .unwrap_err()
+            .cause()
+            .kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(fs.read(&path)?, b"concurrent");
+    fs.truncate(&path, (64 << 20) + 1)?;
+    assert_eq!(
+        writer.snapshot_for_append(&path).err().unwrap().kind(),
+        ErrorKind::FileTooLarge
+    );
+    fs.remove_tree(root)?;
+    Ok(())
+}

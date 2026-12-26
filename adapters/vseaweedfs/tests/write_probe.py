@@ -68,6 +68,17 @@ def main():
                     f.write(b"+")
         assert fs.cat_file(path) == b"short+"
         assert fs.cat_file("/python/b") == b"second+"
+        # Neither an existing nor an absent snapshot may be seeded by
+        # reopening a path that could now name a different file.
+        with fs.transaction:
+            with patch.object(
+                fs, "_copy_remote_to_fileobj", side_effect=AssertionError
+            ):
+                for name in ("/python/b", "/python/absent"):
+                    with fs.open(name, "ab") as f:
+                        f.write(b"!")
+        assert fs.cat_file("/python/b") == b"second+!"
+        assert fs.cat_file("/python/absent") == b"!"
         with patch("vseaweedfs._StagedWrite.max_bytes", 2):
             with pytest.raises(OSError) as oversized:
                 with fs.transaction:
@@ -88,12 +99,20 @@ def main():
                             f.write(b"stale")
                         other.pipe_file(name, b"concurrent")
                 assert fs.cat_file(name) == b"concurrent"
-        with pytest.raises(OSError):
-            with fs.transaction:
-                with fs.open("/python/oversize", "wb") as f:
-                    f.seek(64 << 20)
-                    f.write(b"x")
-        assert not fs.exists("/python/oversize")
+        for op in ("write", "truncate"):
+            with pytest.raises(OSError) as commit:
+                with fs.transaction:
+                    with fs.open("/python/oversize", "wb") as f:
+                        f.write(b"partial")
+                        f.seek(64 << 20)
+                        with pytest.raises(OSError) as oversized:
+                            if op == "write":
+                                f.write(b"x")
+                            else:
+                                f.truncate((64 << 20) + 1)
+                        assert oversized.value.errno == errno.EFBIG
+            assert commit.value.errno == errno.EFBIG
+            assert not fs.exists("/python/oversize")
         stats = fs.write_metrics()
         assert stats["upload_bytes"] >= len(data)
         assert stats["publications"] > 0

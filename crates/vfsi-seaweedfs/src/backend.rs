@@ -1,10 +1,10 @@
 use super::*;
 use api::{RenameMode, SetAttrsOp, Target};
 
-pub(super) fn offset(at: VfOffset, current: u64, end: u64) -> IoResult<u64> {
+pub(super) fn offset(at: VfOffset, current: Option<u64>, end: u64) -> IoResult<u64> {
     Ok(match at {
         VfOffset::At(n) => n,
-        VfOffset::Cur => current,
+        VfOffset::Cur => current.ok_or(ErrorKind::InvalidInput)?,
         VfOffset::End => end,
         _ => return Err(unsupported()),
     })
@@ -450,7 +450,7 @@ impl SeaweedFs {
                     {
                         return Err(invalid_fd());
                     }
-                    Ok((obj?, offset(r.offset, 0, 0)?, r.length))
+                    Ok((obj?, offset(r.offset, None, 0)?, r.length))
                 })
                 .collect();
             let results = self
@@ -462,7 +462,7 @@ impl SeaweedFs {
                 .zip(results)
                 .map(|((r, end), data)| {
                     let data = data.map_err(failed)?;
-                    let at = offset(r.offset, 0, 0).map_err(failed)?;
+                    let at = offset(r.offset, None, 0).map_err(failed)?;
                     Ok(ReadOutput {
                         file: r.file.clone(),
                         offset: at,
@@ -488,7 +488,7 @@ impl SeaweedFs {
                     return Err(invalid_fd());
                 }
                 let end = size(&obj.entry);
-                let at = offset(r.offset, handle.as_ref().map_or(0, |h| h.offset), end)?;
+                let at = offset(r.offset, handle.as_ref().map(|h| h.offset), end)?;
                 let data = self.driver.run(self.remote.read(&obj, at, r.length))?;
                 let next = at + data.len() as u64;
                 if let Some(h) = handle

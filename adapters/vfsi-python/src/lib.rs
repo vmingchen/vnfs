@@ -3031,16 +3031,25 @@ impl NfsClient {
         py: Python<'_>,
         path: PathBuf,
         exclusive: bool,
-    ) -> PyResult<seaweed::Snapshot> {
+        append: bool,
+    ) -> PyResult<(seaweed::Snapshot, Vec<u8>)> {
         self.with_fs(py, move |fs| {
-            let guard = fs
-                .seaweed_writer()?
-                .snapshot_for_write(&path, exclusive)
-                .map_err(|e| to_py_err(e, Some(&path), None))?;
-            Ok(seaweed::Snapshot {
-                pid: std::process::id(),
-                guard: Mutex::new(Some(guard)),
-            })
+            let writer = fs.seaweed_writer()?;
+            let (guard, prefix) = if append {
+                writer.snapshot_for_append(&path)
+            } else {
+                writer
+                    .snapshot_for_write(&path, exclusive)
+                    .map(|guard| (guard, Vec::new()))
+            }
+            .map_err(|e| to_py_err(e, Some(&path), None))?;
+            Ok((
+                seaweed::Snapshot {
+                    pid: std::process::id(),
+                    guard: Mutex::new(Some(guard)),
+                },
+                prefix,
+            ))
         })
     }
 

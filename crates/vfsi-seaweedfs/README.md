@@ -187,7 +187,10 @@ fn publish() -> Result<(), Box<dyn std::error::Error>> {
 
 Pass `true` to require a new file. Publication consumes the snapshot and
 checks the entry again at the filer. New files start with mode 0600.
-The limit is 64 MiB. Changes that restore an identical entry may go
+For a staged append, use `snapshot_for_append(path)` to obtain the guard and
+the original bytes together. Append to those bytes and pass the combined
+data to `publish_snapshot`. A separate read by name could return another
+writer's contents. The limit is 64 MiB. Changes that restore an identical entry may go
 undetected. Reconcile an unknown outcome before starting another write.
 
 Use attribute operations to set permissions, numeric owner and group,

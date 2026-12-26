@@ -18,8 +18,9 @@ if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
 fi
 
 tag=
-if [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF_TYPE:-} == tag ]]; then
-  tag=${GITHUB_REF_NAME:?GitHub tag name is required for a tag push}
+# A workflow dispatch can also target a release tag.
+if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
+  tag=${GITHUB_REF_NAME:?GitHub tag name is required for a tag ref}
 fi
 
 deadline=$(( $(date +%s) + timeout ))

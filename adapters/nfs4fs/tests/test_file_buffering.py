@@ -146,7 +146,9 @@ def test_grouped_spool_rollover_completes_short_disk_write(dummy_fs, monkeypatch
     monkeypatch.setattr(tempfile, "TemporaryFile", short_temporary_file)
     with _open_files(fs, ["/rollover"], "wb") as (file,):
         assert file.write(b"abcdefgh") == 8
-    assert attempts == [b"abcdefgh", b"cdefgh"]
+    # Roll the first block to disk before accepting the next one. Finish
+    # its short write first so the second block cannot overwrite the tail.
+    assert attempts == [b"abcd", b"cd", b"efgh"]
     assert fs.cat_file("/rollover") == b"abcdefgh"
 
 

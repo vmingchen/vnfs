@@ -453,6 +453,8 @@ pub trait VfsiExt: Vfsi {
     /// Root errors and known-size limit violations are outer errors. Reader failures,
     /// including exceeding the remaining budget, belong to the reader slot. An empty manifest
     /// creates the root in Fresh or Atomic mode or clears it in Replace mode.
+    /// An empty merge leaves the root alone unless root attributes are supplied.
+    /// In that case the merge creates the root if needed and applies the attributes.
     /// With whole-tree staging a failed entry cancels publication for its siblings. Those slots
     /// report cancellation. Directory publication failures are outer errors.
     /// If unstaged root metadata also fails after an entry error, its diagnostic

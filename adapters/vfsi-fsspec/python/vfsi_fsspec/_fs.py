@@ -1426,10 +1426,26 @@ class _WriteSpool(tempfile.SpooledTemporaryFile):
 
     def __init__(self, threshold):
         super().__init__(max_size=threshold, mode="w+b", buffering=0)
+        self.max_bytes = None
+
+    def _check_size(self, size):
+        if self.max_bytes is not None and size > self.max_bytes:
+            raise OSError(errno.EFBIG, "transactional file exceeds backend size limit")
+
+    def write(self, data):
+        # SpooledTemporaryFile rolls over only *after* BytesIO allocates
+        # the payload and any sparse gap. Move to disk before either grows.
+        if data and (not self._rolled or self.max_bytes is not None):
+            end = self.tell() + len(data)
+            self._check_size(end)
+            if not self._rolled and end > self._max_size:
+                self.rollover()
+        return self._file.write(data)
 
     def truncate(self, size=None):
         position = self.tell()
         size = position if size is None else operator.index(size)
+        self._check_size(size)
         if not self._rolled:
             with self._file.getbuffer() as buffer:
                 grows = size > len(buffer)
@@ -5655,7 +5671,7 @@ class _DeferredWriteFile:
     def __init__(self, fs, path, mode="wb", *, create_parents=False):
         # Some backends can conditionally publish a private local spool
         # directly, without exposing a temporary name in the remote directory.
-        stage = getattr(type(fs), "_stage_local_write", None)
+        stage = getattr(type(fs), "_stage_snapshot_write", None)
         if stage is None:
             if not fs._native_has_create_permissions:
                 raise ImportError(
@@ -5697,13 +5713,12 @@ class _DeferredWriteFile:
             # a valid NAME_MAX-sized basename must still be writable atomically.
             self.temp_path = posixpath.join(parent, f".nfs4fs-txn-{uuid.uuid4().hex}")
             self._local_stage = stage(fs, path, mode) if stage else None
-            if "a" in mode and self._run_scalar(fs.exists, path):
-                if self._local_stage is None:
-                    fs._copy_remote_to_fileobj(path, self._spool)
-                else:
-                    fs._copy_remote_to_fileobj(
-                        path, self._spool, max_bytes=self._local_stage.max_bytes
-                    )
+            if self._local_stage is not None:
+                self._spool.max_bytes = self._local_stage.max_bytes
+                _write_fully(self._spool, self._local_stage.prefix)
+                del self._local_stage.prefix
+            elif "a" in mode and self._run_scalar(fs.exists, path):
+                fs._copy_remote_to_fileobj(path, self._spool)
                 self._spool.seek(0, io.SEEK_END)
             stack.pop_all()
 
@@ -5751,8 +5766,8 @@ class _DeferredWriteFile:
         try:
             return operation(*args)
         except (OSError, MemoryError, KeyboardInterrupt, SystemExit) as error:
-            # Rollover can run after BytesIO accepted the new bytes. An
-            # allocation failure there must prevent publication as well.
+            # A failed write or rollover must prevent publication even
+            # if the caller catches the error inside the transaction.
             # Rolled spools report invalid seeks/truncations as EINVAL.
             if not (
                 allow_invalid
@@ -6315,7 +6330,7 @@ class VfsiFileSystem(AbstractFileSystem):
     transaction_type = _VfsiTransaction
     _native_module = None
     _backend_options = None
-    _stage_local_write = None
+    _stage_snapshot_write = None
     _observer_factory = None
     _supported_backends = frozenset({"nfs", "smb", "dummy"})
     _default_dir_mode = 0o755

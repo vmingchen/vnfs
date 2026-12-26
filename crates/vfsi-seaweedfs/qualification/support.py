@@ -17,6 +17,13 @@ DEPENDENCIES = {
 FIELDS = "id os architecture client runtime server store topology transport identity layout cache".split()
 
 
+def unique(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return values
+
+
 def fingerprint(data):
     return hashlib.sha256(
         json.dumps(
@@ -84,7 +91,7 @@ def main():
     parser.add_argument("matrix", type=Path)
     parser.add_argument("--expect", help="frozen matrix digest")
     args = parser.parse_args()
-    matrix = json.loads(args.matrix.read_text())
+    matrix = json.loads(args.matrix.read_bytes(), object_pairs_hook=unique)
     sha = validate(matrix)
     if args.expect is not None and sha != args.expect:
         parser.error("configuration changed after freeze")

@@ -998,3 +998,33 @@ fn reused_sibling_directories_reject_links_and_files_without_blocking_peers() {
     assert_eq!(client.read("out/occupied").unwrap(), b"original");
     assert!(client.list("out/protected").unwrap().is_empty());
 }
+
+#[test]
+fn empty_each_merge_applies_root_metadata_and_checks_invalid_attributes() {
+    use std::os::unix::fs::PermissionsExt;
+    use vnfs::directory::{Permissions, SetAttrs};
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    let root = temp.path().join("out");
+    fs.build_tree_each_with("out", [], TreeOptions::new())
+        .unwrap();
+    assert!(!root.exists());
+    let invalid = TreeOptions::new().with_root_attrs(SetAttrs::new().len(1));
+    assert_eq!(
+        fs.build_tree_each_with("out", [], invalid)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(!root.exists());
+    for mode in [0o700, 0o750] {
+        let options = TreeOptions::new()
+            .with_root_attrs(SetAttrs::new().permissions(Permissions::from_mode(mode)));
+        assert!(
+            fs.build_tree_each_with("out", [], options)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, mode);
+    }
+}

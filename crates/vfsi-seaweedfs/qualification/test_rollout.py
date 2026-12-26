@@ -4,8 +4,8 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import unittest
-from rollout import audit, GATES, METRICS, PHASES, unique
-from support import validate
+from rollout import audit, GATES, METRICS, PHASES
+from support import unique, validate
 
 SHA = "a" * 64
 
