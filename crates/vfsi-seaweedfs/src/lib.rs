@@ -28,13 +28,16 @@ mod gzip;
 mod metrics;
 pub use metrics::{Metrics, ReadEvent, Snapshot};
 mod mutation;
+pub use mutation::WriteSnapshot;
 mod plan;
 mod remote;
 mod tls;
 pub use tls::Tls;
 
 use pb::{Entry, FuseAttributes};
-use remote::{Object, Remote, check_file, server_error, size, split, status};
+#[cfg(test)]
+use remote::check_file;
+use remote::{Object, Remote, server_error, size, split, status};
 use std::{
     collections::HashMap,
     future::Future,

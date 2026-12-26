@@ -210,5 +210,11 @@ of warmed baseline. Continue monitoring after promotion.
 ## O — Keep writes separate
 
 Follow the companion `test/vfsi/DURABILITY.md` only in isolated disposable
-staging. Test scoped uploads and native encryption separately with the
-companion TLS fixture. Production writes and tree builds remain blocked. A passing read rollout cannot authorize writes.
+staging. Require paired Rust and Python read probes and a persistent
+writer in the fault campaign. Run the authenticated Python endurance
+sequence with native encryption, the separate Rust durability sequence,
+and the interruption and orphan checks. Preserve ambiguous outcomes and
+operator-assisted recoveries separately from automatic successes.
+Document the SQLite locking configuration used for each run. Requalify
+on the intended metadata store with independent hosts, access controls
+and backups. Production writes and tree builds remain blocked. A passing read rollout cannot authorize writes.

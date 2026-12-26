@@ -83,9 +83,11 @@ impl HandleBackend for SeaweedFs {
     ) -> IoResult<VfAttrs> {
         helpers::native_metadata_impl_default(self, target, options)
     }
-    fn set_attributes_impl(&mut self, _: &SetAttrsOp<Target<'_, FileOperand>>) -> IoResult<()> {
-        self.require_writable()?;
-        Err(unsupported())
+    fn set_attributes_impl(&mut self, op: &SetAttrsOp<Target<'_, FileOperand>>) -> IoResult<()> {
+        self.update_attrs(op).map_err(OpError::into_cause)
+    }
+    fn vsetattrs_impl(&mut self, ops: &[SetAttrsOp<Target<'_, FileOperand>>]) -> EachResult<()> {
+        Ok(ops.iter().map(|op| self.update_attrs(op)).collect())
     }
 }
 

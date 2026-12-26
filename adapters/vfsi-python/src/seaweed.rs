@@ -1,8 +1,18 @@
-//! Read-only SeaweedFS sessions for the shared vector binding.
+//! SeaweedFS sessions for the shared vector binding.
 use super::*;
 use vfsi_seaweedfs::{ReadPolicy, SeaweedFs, Tls};
 
-impl BindingBackend for SeaweedFs {}
+impl BindingBackend for SeaweedFs {
+    fn seaweed_writer(&mut self) -> PyResult<&mut SeaweedFs> {
+        Ok(self)
+    }
+}
+
+#[pyclass(frozen)]
+pub(super) struct Snapshot {
+    pub pid: u32,
+    pub guard: Mutex<Option<vfsi_seaweedfs::WriteSnapshot>>,
+}
 
 // One collector per Python filesystem and process. Pool connections and
 // replacement sessions share counters without sharing client state.
@@ -39,6 +49,14 @@ impl SeaweedMetrics {
             ("volume_retries", s.volume_retries),
             ("route_refreshes", s.route_refreshes),
             ("filer_failovers", s.filer_failovers),
+            ("upload_attempts", s.upload_attempts),
+            ("upload_bytes", s.upload_bytes),
+            ("upload_errors", s.upload_errors),
+            ("discard_attempts", s.discard_attempts),
+            ("discard_confirmed", s.discard_confirmed),
+            ("publications", s.publications),
+            ("publication_conflicts", s.publication_conflicts),
+            ("publication_unknown", s.publication_unknown),
             ("read_batches", s.read_batches),
             ("read_items", s.read_items),
             ("read_errors", s.read_errors),
@@ -59,6 +77,7 @@ impl SeaweedMetrics {
 #[pyo3(from_item_all)]
 pub(super) struct Options {
     metrics: Py<SeaweedMetrics>,
+    writable: bool,
     concurrency: usize,
     max_refreshes: u8,
     root: String,
@@ -82,7 +101,6 @@ impl Options {
             )
         };
         let mut builder = SeaweedFs::builder(host)
-            .read_only()
             .metrics(
                 self.metrics
                     .get()
@@ -98,6 +116,17 @@ impl Options {
                 max_refreshes: self.max_refreshes,
                 ..Default::default()
             });
+        if self.writable {
+            if self.ca_file.is_none()
+                || self.cache_bytes != 0
+                || self.watch_metadata
+                || !self.fallback_filers.is_empty()
+            {
+                return Err(invalid());
+            }
+        } else {
+            builder = builder.read_only();
+        }
         for address in self.fallback_filers {
             builder = builder.fallback_filer(address);
         }
@@ -116,6 +145,9 @@ impl Options {
             }
             if let Some(endpoints) = self.volume_endpoints {
                 tls = tls.with_volume_endpoints(endpoints)?;
+            }
+            if self.writable {
+                tls = tls.with_write_access()?;
             }
             builder = builder.tls(tls);
         } else if self.key_file.is_some()

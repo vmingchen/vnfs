@@ -11,6 +11,8 @@ and directory metadata. Connect directly to NFS from Rust, Python, or C without
 a kernel mount.
 For SeaweedFS, the experimental [Rust backend](crates/vfsi-seaweedfs/)
 batches filer lookups and reads chunks directly from volume servers.
+The [Python adapter](adapters/vseaweedfs/) exposes batched reads and
+opt-in authenticated writes through fsspec.
 For local files on Windows, [choose a native Rust backend](#choosing-a-windows-backend).
 
 The project builds on my FAST ’17 paper,

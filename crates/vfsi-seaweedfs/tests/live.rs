@@ -887,14 +887,112 @@ fn all_build_modes_preserve_supported_entries_and_reject_unsupported_ones() -> R
         );
         let attr_dir = format!("{dir}-attrs");
         let attrs = SetAttrs::new().permissions(Permissions::from_mode(0o600));
-        let err = fs
-            .tree_builder(&attr_dir)
+        fs.tree_builder(&attr_dir)
             .with_mode(mode)
             .add_entry(TreeEntry::file("file", b"bytes").with_attrs(attrs))
-            .build()
-            .unwrap_err();
-        assert_eq!(err.cause().kind(), ErrorKind::Unsupported, "{mode:?}");
+            .build()?;
+        assert_eq!(
+            fs.attrs(format!("{attr_dir}/file"))?.mode().unwrap() & 0o7777,
+            0o600,
+            "{mode:?}"
+        );
     }
+    admin.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn conditional_attributes_and_sparse_resize() -> Result {
+    use std::time::{Duration, UNIX_EPOCH};
+    let (fs, root) = fixture("attr");
+    let p = format!("{root}/file");
+    let d = format!("{root}/dir");
+    fs.mkdir(&d)?;
+    fs.write(&p, b"abcdef")?;
+    let time = UNIX_EPOCH + Duration::new(1_777_777_777, 234_567_890);
+    fs.vset_attrs(
+        &[&p, &d],
+        SetAttrs::new()
+            .permissions(Permissions::from_mode(0o751))
+            .uid(500)
+            .gid(600)
+            .accessed(time)
+            .modified(time),
+    )?;
+    for item in [&d, &p] {
+        let a = fs.attrs_with(item, Attributes::all())?;
+        assert_eq!(a.mode().unwrap() & 0o7777, 0o751);
+        assert_eq!((a.uid(), a.gid()), (Some(500), Some(600)));
+        assert_eq!(a.modified(), Some(time));
+        assert_eq!(a.accessed(), Some(time));
+    }
+    assert!(fs.truncate(&d, 0).is_err());
+    let file = fs.open(&p)?;
+    assert!(fs.truncate(Target::Opened(&file), 2).is_err());
+    fs.vclose([file])?;
+    let opened = fs.open_with(&p, OpenOptions::new().with_write(true))?;
+    fs.truncate(Target::Opened(&opened), 3)?;
+    fs.truncate(Target::Opened(&opened), 7)?;
+    assert_eq!(fs.read(&p)?, b"abc\0\0\0\0");
+    fs.truncate(Target::Opened(&opened), 1 << 35)?;
+    assert_eq!(fs.attrs(Target::Opened(&opened))?.len(), Some(1 << 35));
+    let peer = SeaweedFs::connect(std::env::var("VFSI_SEAWEEDFS")?)?;
+    peer.write(&p, b"peer")?;
+    assert!(fs.truncate(Target::Opened(&opened), 0).is_err());
+    fs.vclose([opened])?;
+    assert_eq!(fs.read(&p)?, b"peer");
+    fs.truncate(&p, 0)?;
+    assert!(fs.read(&p)?.is_empty());
+    fs.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn copy_windows_publish_once_and_preserve_sparse_prefix() -> Result {
+    use vfsi_sync::{ExtentPair, backend::VectorBackend};
+    let (admin, root) = fixture("copy-window");
+    let stats = vfsi_seaweedfs::Metrics::default();
+    let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .metrics(stats.clone())
+        .root(&root)
+        .connect()?;
+    fs.write("source", b"start")?;
+    let far = (64_u64 << 20) + 3;
+    let opened = fs.open_with("source", OpenOptions::new().with_write(true))?;
+    fs.vwrite_ops([WriteOp::at(&opened, far, b"end")], Default::default())?;
+    fs.vclose([opened])?;
+    let before = stats.snapshot();
+    fs.copy("source", "dest")?;
+    let after = stats.snapshot();
+    assert_eq!(after.publications - before.publications, 1);
+    assert_eq!(after.upload_bytes - before.upload_bytes, far + 3);
+    fs.remove("source")?;
+    let file = fs.open("dest")?;
+    let mut ranges = fs.vread_ops(
+        [ReadOp::range(&file, 0, 6), ReadOp::range(&file, far - 1, 6)],
+        Default::default(),
+    )?;
+    assert_eq!(ranges.pop().unwrap().into_data().unwrap(), b"\0end");
+    assert_eq!(ranges.pop().unwrap().into_data().unwrap(), b"start\0");
+    fs.vclose([file])?;
+    fs.write("tail", b"last")?;
+    let mut backend = fs.into_inner().ok().unwrap();
+    let pair = ExtentPair::new("tail", 0, "dest", far, None);
+    let before = stats.snapshot();
+    backend
+        .vcopy_data_impl(&[pair])?
+        .pop()
+        .unwrap()
+        .map_err(|e| e.into_cause())?;
+    let after = stats.snapshot();
+    assert_eq!(after.volume - before.volume, 1);
+    assert_eq!(after.upload_bytes - before.upload_bytes, 4);
+    let file = admin.open(format!("{root}/dest"))?;
+    let mut ranges = admin.vread_ops([ReadOp::range(&file, far - 1, 6)], Default::default())?;
+    assert_eq!(ranges.pop().unwrap().into_data().unwrap(), b"\0last");
+    admin.vclose([file])?;
     admin.remove_tree(root)?;
     Ok(())
 }

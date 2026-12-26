@@ -1,4 +1,5 @@
 use super::*;
+use api::{SetAttrsOp, Target};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_WRITE: u64 = 64 << 20;
@@ -8,14 +9,20 @@ enum Content<'a> {
     Symlink(&'a str),
     Replace(u64, &'a [u8]),
     Patch(u64, &'a [u8]),
+    Copy {
+        source: &'a Object,
+        start: u64,
+        at: u64,
+        length: u64,
+    },
 }
 
 // Leave ample room below the read-side expansion budget, including
 // manifests the filer may introduce when folding the next write.
-fn can_patch(e: &Entry, bytes: usize) -> bool {
+fn can_patch(e: &Entry, bytes: usize, beyond_eof: bool) -> bool {
     e.content.is_empty()
         && e.chunks.len().saturating_add(bytes.div_ceil(4 << 20)) <= 4096
-        && !e.chunks.iter().any(|c| c.is_chunk_manifest)
+        && (beyond_eof || !e.chunks.iter().any(|c| c.is_chunk_manifest))
 }
 
 fn retained_size(e: &Entry) -> IoResult<u64> {
@@ -39,20 +46,20 @@ fn rejected_publication(reply: &OpResult<pb::CreateEntryResponse>) -> Option<Err
 fn unknown(e: IoError) -> OpError {
     OpError::unknown(e, None)
 }
+// An untyped transport reply can include application error text from a
+// proxy or post-commit processing. Text alone cannot prove non-publication.
 fn rpc_error(s: tonic::Status) -> OpError {
-    let err = status(s);
-    match err.kind() {
-        ErrorKind::AlreadyExists
-        | ErrorKind::PermissionDenied
-        | ErrorKind::NotFound
-        | ErrorKind::InvalidInput
-        | ErrorKind::DirectoryNotEmpty
-        | ErrorKind::NotADirectory
-        | ErrorKind::IsADirectory
-        | ErrorKind::Unsupported => failed(err),
-        _ => unknown(err),
+    match s.code() {
+        tonic::Code::AlreadyExists
+        | tonic::Code::PermissionDenied
+        | tonic::Code::Unauthenticated
+        | tonic::Code::InvalidArgument
+        | tonic::Code::NotFound
+        | tonic::Code::Unimplemented => failed(status(s)),
+        _ => unknown(status(s)),
     }
 }
+
 fn existing(old: IoResult<Object>) -> IoResult<Option<Object>> {
     match old {
         Ok(o) => Ok(Some(o)),
@@ -73,7 +80,184 @@ fn same_version(a: &Entry, b: &Entry) -> bool {
                 && matches!((remote::fid(x), remote::fid(y)), (Ok(l),Ok(r)) if l==r)
         })
 }
+fn clear_digests(entry: &mut Entry) {
+    entry.attributes.as_mut().unwrap().md5.clear();
+    // Keep this in sync with filer_pb.S3ContentDigestKeys.
+    for key in [
+        "Seaweed-X-Amz-ETag",
+        "x-seaweedfs-checksum-algorithm",
+        "x-seaweedfs-checksum-value",
+        "x-seaweedfs-checksum-type",
+    ] {
+        entry.extended.remove(key);
+    }
+}
+
+fn mutable_entry(entry: &Entry) -> IoResult<()> {
+    if entry.attributes.as_ref().is_none_or(|a| a.ttl_sec != 0)
+        || !entry.hard_link_id.is_empty()
+        || entry.hard_link_counter > 1
+        || entry.remote_entry.is_some()
+        || entry.worm_enforced_at_ts_ns != 0
+    {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
+// Clip every overlapping layer so extending again cannot resurrect hidden bytes.
+// Only the logical bounds change. Never edit or delete a shared physical needle.
+fn resize(entry: &mut Entry, len: u64) -> IoResult<()> {
+    if len > i64::MAX as u64 {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    retained_size(entry)?;
+    entry.chunks.retain_mut(|chunk| {
+        chunk.size = chunk.size.min(len.saturating_sub(chunk.offset as u64));
+        chunk.size != 0
+    });
+    if len < entry.content.len() as u64 {
+        // Only narrow after checking the bound. A sparse extension can
+        // exceed usize on 32-bit hosts without changing the inline prefix.
+        entry.content.truncate(len as usize);
+    }
+    entry.attributes.as_mut().unwrap().file_size = len;
+    clear_digests(entry);
+    Ok(())
+}
+
+/// A one-use guard for locally staged data. The captured entry can contain
+/// sensitive metadata. Keep it in this process and on the original filesystem.
+pub struct WriteSnapshot {
+    path: String,
+    expected: Option<Arc<Entry>>,
+}
+
 impl SeaweedFs {
+    /// Capture the current file (or its absence) before staging a replacement.
+    /// Exclusive creation fails if a name already exists. No remote stage is created.
+    pub fn snapshot_for_write(&self, path: &Path, exclusive: bool) -> IoResult<WriteSnapshot> {
+        let path = self.mutable_path(path)?;
+        let expected = existing(self.driver.run(self.remote.object(&path)))?.map(|o| o.entry);
+        if let Some(entry) = &expected {
+            if exclusive {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            self.remote.check_read(entry)?;
+            mutable_entry(entry)?;
+        }
+        Ok(WriteSnapshot { path, expected })
+    }
+
+    /// Publish up to 64 MiB only if the captured entry still matches.
+    /// New files start with mode 0600. The filer checks the condition again at commit.
+    /// An unknown result requires reconciliation, never automatic replay.
+    pub fn publish_snapshot(
+        &mut self,
+        path: &Path,
+        snapshot: WriteSnapshot,
+        data: &[u8],
+    ) -> OpResult<()> {
+        let path = self.mutable_path(path).map_err(OpError::not_attempted)?;
+        if path != snapshot.path {
+            return Err(OpError::not_attempted(ErrorKind::InvalidInput.into()));
+        }
+        let current = existing(self.driver.run(self.remote.object(&path))).map_err(failed)?;
+        if current.as_ref().map(|o| &o.entry) != snapshot.expected.as_ref() {
+            let kind = if snapshot.expected.is_none() {
+                ErrorKind::AlreadyExists
+            } else {
+                ErrorKind::WouldBlock
+            };
+            return Err(failed(kind.into()));
+        }
+        self.store(&path, current.as_ref(), 0o600, data).map(drop)
+    }
+
+    pub(super) fn update_attrs(
+        &mut self,
+        op: &SetAttrsOp<Target<'_, FileOperand>>,
+    ) -> OpResult<()> {
+        self.require_writable().map_err(OpError::not_attempted)?;
+        let (path, old) = match *op.target() {
+            Target::Path(p) => {
+                let path = self.mutable_path(p).map_err(OpError::not_attempted)?;
+                let obj = self.driver.run(self.remote.object(&path)).map_err(failed)?;
+                (path, obj)
+            }
+            Target::Opened(f) => {
+                let path = self.operand(f).map_err(failed)?;
+                let h = f
+                    .fd()
+                    .and_then(|fd| self.handles.get(&fd))
+                    .ok_or_else(|| failed(invalid_fd()))?;
+                if op.requested_len().is_some() && h.flags & libc::O_ACCMODE == libc::O_RDONLY {
+                    return Err(failed(invalid_fd()));
+                }
+                (path, h.object.clone())
+            }
+            Target::Handle(_) => return Err(OpError::not_attempted(unsupported())),
+        };
+        let mut entry = old.entry.as_ref().clone();
+        mutable_entry(&entry).map_err(failed)?;
+        match metadata(&entry).map_err(failed)?.1 {
+            VfType::Regular => self.remote.check_read(&entry).map_err(failed)?,
+            VfType::Directory if op.requested_len().is_some() => {
+                return Err(failed(ErrorKind::IsADirectory.into()));
+            }
+            VfType::Directory => (),
+            VfType::Symlink
+                if !op.follow_final_symlink()
+                    && op.requested_len().is_none()
+                    && op.requested_permissions().is_none() => {}
+            _ => return Err(failed(unsupported())),
+        }
+        let now = vfsi_core::internal::system_time_parts(SystemTime::now()).map_err(failed)?;
+        if let Some(len) = op.requested_len() {
+            resize(&mut entry, len).map_err(failed)?;
+        }
+        let a = entry.attributes.as_mut().unwrap();
+        if let Some(uid) = op.requested_uid() {
+            a.uid = uid;
+            a.user_name.clear();
+        }
+        if let Some(gid) = op.requested_gid() {
+            a.gid = gid;
+            a.group_name.clear();
+        }
+        if op.requested_uid().is_some()
+            || op.requested_gid().is_some()
+            || op.requested_len().is_some()
+        {
+            a.file_mode &= !(0o6000 | 1 << 23 | 1 << 22);
+        }
+        if let Some(mode) = op.requested_permissions() {
+            a.file_mode &= !(0o7777 | 1 << 23 | 1 << 22 | 1 << 20);
+            a.file_mode |= mode.mode();
+        }
+        if let Some(time) = op.requested_accessed() {
+            let (secs, nanos) = vfsi_core::internal::system_time_parts(time).map_err(failed)?;
+            a.atime = secs;
+            a.atime_ns = nanos as i32;
+        }
+        if let Some((secs, nanos)) = op
+            .requested_modified()
+            .map(vfsi_core::internal::system_time_parts)
+            .transpose()
+            .map_err(failed)?
+            .or_else(|| op.requested_len().map(|_| now))
+        {
+            a.mtime = secs;
+            a.mtime_ns = nanos as i32;
+        }
+        a.ctime = now.0;
+        a.ctime_ns = now.1 as i32;
+        entry.commit_ts_ns = 0;
+        let (directory, _) = self.parent(&path).map_err(failed)?;
+        let committed = self.commit_entry(directory, Some(&old), entry, HashMap::new(), vec![])?;
+        self.refresh(&path, Some(&old), committed).map(drop)
+    }
+
     pub(super) fn invalidate(&mut self) {
         if let Some(c) = &mut self.cache {
             c.clear()
@@ -105,13 +289,18 @@ impl SeaweedFs {
     ) -> OpResult<Option<Entry>> {
         self.require_writable().map_err(OpError::not_attempted)?;
         let (at, data, retain) = match content {
+            Content::Copy { at, .. } => (at, &[][..], false),
             Content::Directory | Content::Symlink(_) => (0, &[][..], false),
             Content::Replace(at, bytes) => (at, bytes, false),
             Content::Patch(at, bytes) => (at, bytes, true),
         };
         let is_dir = matches!(content, Content::Directory);
+        let bytes = match content {
+            Content::Copy { length, .. } => length,
+            _ => data.len() as u64,
+        };
         let end = at
-            .checked_add(data.len() as u64)
+            .checked_add(bytes)
             .filter(|&x| x <= i64::MAX as u64)
             .ok_or_else(|| failed(ErrorKind::FileTooLarge.into()))?;
         if data.len() as u64 > MAX_WRITE {
@@ -122,13 +311,8 @@ impl SeaweedFs {
             .duration_since(UNIX_EPOCH)
             .map_err(|e| failed(IoError::other(e)))?;
         let mut entry = if let Some(o) = old {
-            check_file(&o.entry).map_err(failed)?;
-            if o.entry.attributes.as_ref().is_some_and(|a| a.ttl_sec != 0)
-                || !o.entry.hard_link_id.is_empty()
-                || o.entry.worm_enforced_at_ts_ns != 0
-            {
-                return Err(failed(unsupported()));
-            }
+            self.remote.check_read(&o.entry).map_err(failed)?;
+            mutable_entry(&o.entry).map_err(failed)?;
             o.entry.as_ref().clone()
         } else {
             Entry {
@@ -157,44 +341,76 @@ impl SeaweedFs {
                         .ok_or_else(|| failed(ErrorKind::InvalidData.into()))?;
                 }
             }
+        } else if matches!(content, Content::Copy { .. }) && at > 0 {
+            // Retain only the old destination prefix, including sparse holes.
+            resize(&mut entry, at).map_err(failed)?;
         } else {
             entry.chunks.clear();
+            entry.content.clear();
         }
         let a = entry.attributes.as_mut().unwrap();
         if let Content::Symlink(target) = content {
             a.file_mode |= 1 << 27;
             a.symlink_target = target.to_owned();
         }
+        if old.is_some() {
+            a.file_mode &= !(0o6000 | 1 << 23 | 1 << 22);
+        }
         a.mtime = now.as_secs() as i64;
         a.mtime_ns = now.subsec_nanos() as i32;
         a.ctime = a.mtime;
         a.ctime_ns = a.mtime_ns;
         a.file_size = length;
-        a.md5.clear();
-        // Keep this in sync with filer_pb.S3ContentDigestKeys.
-        for key in [
-            "Seaweed-X-Amz-ETag",
-            "x-seaweedfs-checksum-algorithm",
-            "x-seaweedfs-checksum-value",
-            "x-seaweedfs-checksum-type",
-        ] {
-            entry.extended.remove(key);
-        }
-        entry.content.clear();
+        clear_digests(&mut entry);
+        let inline = std::mem::take(&mut entry.content);
         entry.commit_ts_ns = 0;
         let mut chunk_auth = HashMap::new();
         let mut grants = Vec::new();
-        for remote::Upload { chunk, auth, grant } in self
+        let parts = self
             .driver
-            .run(self.remote.upload_parts(path, data, ts, at))
-            .map_err(failed)?
-        {
+            .run(async {
+                if let Content::Copy {
+                    source,
+                    start,
+                    length,
+                    ..
+                } = content
+                {
+                    self.remote
+                        .upload_copy(
+                            path,
+                            ts,
+                            &inline,
+                            source,
+                            start,
+                            at,
+                            length,
+                            entry.chunks.len(),
+                        )
+                        .await
+                } else {
+                    self.remote.upload_parts(path, data, ts, at).await
+                }
+            })
+            .map_err(failed)?;
+        for remote::Upload { chunk, auth, grant } in parts {
             grants.push(grant);
             if !auth.is_empty() {
                 chunk_auth.insert(chunk.file_id.clone(), auth);
             }
             entry.chunks.push(chunk)
         }
+        self.commit_entry(directory, old, entry, chunk_auth, grants)
+    }
+
+    fn commit_entry(
+        &mut self,
+        directory: String,
+        old: Option<&Object>,
+        entry: Entry,
+        chunk_auth: HashMap<String, String>,
+        grants: Vec<remote::Grant>,
+    ) -> OpResult<Option<Entry>> {
         let condition = old.map(|o| pb::WriteCondition {
             clauses: vec![pb::write_condition::Clause {
                 kind: pb::write_condition::Kind::IfEntryEqual as i32,
@@ -213,6 +429,7 @@ impl SeaweedFs {
             ..Default::default()
         };
         self.invalidate();
+        metrics::count(&self.remote.metrics, |c| &c.publications);
         let response = self
             .driver
             .run(async {
@@ -226,14 +443,22 @@ impl SeaweedFs {
             .map_err(unknown)
             .and_then(|reply| reply.map(tonic::Response::into_inner).map_err(rpc_error));
         if let Some(kind) = rejected_publication(&response) {
+            if kind == ErrorKind::WouldBlock {
+                metrics::count(&self.remote.metrics, |c| &c.publication_conflicts);
+            }
             let _ = self.driver.run(async {
                 self.remote.discard(grants).await;
                 Ok(())
             });
             return Err(failed(IoError::new(kind, response?.error)));
         }
-        let response = response?;
+        let response = response.inspect_err(|err| {
+            if err.state() == vfsi_core::FailureState::Unknown {
+                metrics::count(&self.remote.metrics, |c| &c.publication_unknown);
+            }
+        })?;
         if response.error_code != 0 || !response.error.is_empty() {
+            metrics::count(&self.remote.metrics, |c| &c.publication_unknown);
             return Err(unknown(server_error(&response.error)));
         }
         Ok(response
@@ -274,9 +499,17 @@ impl SeaweedFs {
         mode: u32,
         content: Content<'_>,
     ) -> OpResult<Object> {
-        let committed = self
-            .publish(path, old, mode, content)?
-            .ok_or_else(|| unknown(IoError::other("missing create event")))?;
+        let committed = self.publish(path, old, mode, content)?;
+        self.refresh(path, old, committed)
+    }
+
+    fn refresh(
+        &mut self,
+        path: &str,
+        old: Option<&Object>,
+        committed: Option<Entry>,
+    ) -> OpResult<Object> {
+        let committed = committed.ok_or_else(|| unknown(IoError::other("missing create event")))?;
         // Use the filer's canonical entry for subsequent conditional updates.
         let fresh = self.driver.run(self.remote.object(path)).map_err(unknown)?;
         if !same_version(&committed, &fresh.entry) {
@@ -351,7 +584,7 @@ impl SeaweedFs {
         // Inline bytes cannot coexist with chunks. Manifest descendants
         // can have newer timestamps than their parent, so an overlapping
         // patch needs the bounded reconstruction path below.
-        if can_patch(&o.entry, bytes.len()) {
+        if can_patch(&o.entry, bytes.len(), at >= len) {
             return self
                 .store_content(path, old, mode, Content::Patch(at, bytes))
                 .map(drop);
@@ -392,7 +625,7 @@ impl SeaweedFs {
         };
         let end = old.as_ref().map_or(0, |o| size(&o.entry));
         if let Some(o) = &old {
-            check_file(&o.entry).map_err(failed)?;
+            self.remote.check_read(&o.entry).map_err(failed)?;
         }
         let at = if append {
             end
@@ -436,29 +669,19 @@ impl SeaweedFs {
         let n = size(&source.entry)
             .saturating_sub(pair.src_offset)
             .min(pair.length.unwrap_or(u64::MAX));
-        if pair.dst_offset > MAX_WRITE || n > MAX_WRITE - pair.dst_offset {
-            return Err(failed(ErrorKind::FileTooLarge.into()));
-        }
-        let bytes = self
-            .driver
-            .run(self.remote.read(&source, pair.src_offset, n as usize))
-            .map_err(failed)?;
-        // Like the POSIX backend, keep the prefix and truncate at the
-        // actual end of the copy, even when the source ends early.
-        if pair.dst_offset == 0 {
-            return self.store(&dst, old.as_ref(), 0o644, &bytes).map(drop);
-        }
-        let at = pair.dst_offset as usize;
-        let mut data = match &old {
-            Some(o) => self
-                .driver
-                .run(self.remote.read(o, 0, at))
-                .map_err(failed)?,
-            None => Vec::new(),
-        };
-        data.resize(at, 0);
-        data.extend_from_slice(&bytes);
-        self.store(&dst, old.as_ref(), 0o644, &data).map(drop)
+        self.remote.check_read(&source.entry).map_err(failed)?;
+        self.store_content(
+            &dst,
+            old.as_ref(),
+            0o644,
+            Content::Copy {
+                source: &source,
+                start: pair.src_offset,
+                at: pair.dst_offset,
+                length: n,
+            },
+        )
+        .map(drop)
     }
 
     pub(super) fn remove_one(&mut self, file: &FileOperand) -> OpResult<()> {
@@ -569,6 +792,32 @@ mod tests {
         );
     }
     #[test]
+    fn sparse_extension_preserves_only_the_untruncated_inline_prefix() {
+        let mut entry = Entry {
+            attributes: Some(FuseAttributes::default()),
+            content: b"abcdef".to_vec(),
+            ..Default::default()
+        };
+        resize(&mut entry, 3).unwrap();
+        resize(&mut entry, 1 << 35).unwrap();
+        assert_eq!(entry.content, b"abc");
+        assert_eq!(size(&entry), 1 << 35);
+    }
+
+    #[test]
+    fn opaque_publication_status_never_implies_a_safe_retry() {
+        for msg in ["file already exists", "file not found", "permission denied"] {
+            assert_eq!(
+                rpc_error(tonic::Status::unknown(msg)).state(),
+                vfsi_core::FailureState::Unknown
+            );
+        }
+        assert_eq!(
+            rpc_error(tonic::Status::permission_denied("denied")).state(),
+            vfsi_core::FailureState::Failed
+        );
+    }
+    #[test]
     fn only_clear_unambiguously_rejected_uploads() {
         for (code, kind) in [
             (pb::FilerError::PreconditionFailed, ErrorKind::WouldBlock),
@@ -601,10 +850,11 @@ mod tests {
             chunks: vec![pb::FileChunk::default(); 4095],
             ..Default::default()
         };
-        assert!(can_patch(&e, 1));
-        assert!(!can_patch(&e, (4 << 20) + 1));
+        assert!(can_patch(&e, 1, false));
+        assert!(!can_patch(&e, (4 << 20) + 1, false));
         e.chunks.truncate(1);
         e.chunks[0].is_chunk_manifest = true;
-        assert!(!can_patch(&e, 1));
+        assert!(can_patch(&e, 1, true));
+        assert!(!can_patch(&e, 1, false));
     }
 }

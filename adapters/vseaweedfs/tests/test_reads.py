@@ -198,3 +198,27 @@ def test_blockcache_does_not_cross_roots(address, tmp_path):
             )
             with cached.open("/f00000", "rb", block_size=4096) as stream:
                 assert len(stream.read()) == size
+
+
+def test_writer_requires_explicit_secure_options():
+    for invalid in (1, "false", None):
+        with pytest.raises(TypeError, match="writable"):
+            SeaweedFileSystem(writable=invalid)
+    options = dict(
+        ca_file="ca",
+        cert_file="cert",
+        key_file="key",
+        token_file="token",
+        volume_endpoints=["localhost:18097"],
+    )
+    for key in options:
+        with pytest.raises(ValueError, match="mutual TLS"):
+            SeaweedFileSystem(writable=True, **{**options, key: None})
+    for invalid in [
+        dict(fallback_filers=["localhost:28897"]),
+        dict(cache_bytes=4096, cache_ttl=1),
+        dict(watch_metadata=True),
+        dict(use_listings_cache=True),
+    ]:
+        with pytest.raises(ValueError, match="one filer"):
+            SeaweedFileSystem(writable=True, **options, **invalid)

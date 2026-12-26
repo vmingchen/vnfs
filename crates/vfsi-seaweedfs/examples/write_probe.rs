@@ -21,7 +21,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(mode) = std::env::args().nth(1) {
         use vfsi_core::FailureState;
+        let stats = vfsi_seaweedfs::Metrics::default();
         let fs = SeaweedFs::builder("127.0.0.1:28899")
+            .metrics(stats.clone())
             .root("/probe")
             .connect()?;
         let file = fs.open_with(
@@ -41,6 +43,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             assert_eq!(err.state(), FailureState::Unknown);
         }
+        let counters = stats.snapshot();
+        assert_eq!(counters.publications, u64::from(mode != "ttl-assign"));
+        assert_eq!(
+            counters.publication_unknown,
+            u64::from(!mode.starts_with("ttl-"))
+        );
+        assert_eq!(counters.discard_attempts, u64::from(mode == "ttl-publish"));
+        assert_eq!(counters.discard_confirmed, counters.discard_attempts);
         assert!(err.progress().is_none());
         fs.vclose([file])?;
         return Ok(());

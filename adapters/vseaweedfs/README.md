@@ -8,7 +8,7 @@ volume reads. No kernel mount is required.
 import fsspec
 from vseaweedfs import SeaweedFileSystem
 
-with SeaweedFileSystem("localhost:18888",root="/dataset") as fs:
+with SeaweedFileSystem("localhost:18888", root="/dataset") as fs:
     files = fs.cat(["/index", "/labels"])
     windows = fs.cat_ranges(["/data", "/data"], [0, 8192], [4096, 12288])
     files_in_tree = fs.find("/")
@@ -67,3 +67,45 @@ client instance because it cannot verify a durable cluster identity.
 Reopening a client therefore also starts a new blockcache generation.
 Other fsspec wrappers can reuse files by path alone. Avoid disk caches
 when grants can change or plaintext cannot be stored locally.
+
+## Write to a disposable cluster
+
+Use one authoritative filer with mutual TLS and a separate scoped writer
+grant. Allow only trusted volume addresses. Leave shared caches, metadata
+watching and fallback filers disabled. Verify the server requirements in
+the [Rust write guide](../../crates/vfsi-seaweedfs/README.md#experimental-authenticated-writes)
+before enabling writes.
+
+```python
+from vseaweedfs import SeaweedFileSystem
+
+with SeaweedFileSystem(
+    "filer.example:18888",
+    root="/scratch",
+    writable=True,
+    ca_file="ca.crt",
+    cert_file="client.crt",
+    key_file="client.key",
+    token_file="writer.token",
+    volume_endpoints=["volume.example:8080"],
+) as fs:
+    fs.pipe({"/first": b"one", "/second": b"two"})
+    with fs.transaction:
+        with fs.open("/summary", "wb") as out:
+            out.write(b"two files")
+    print(fs.write_metrics())
+```
+
+Ordinary writes can create or truncate the destination before the data
+arrives. Use a transaction for conditional publication of individual files.
+Each staged writer captures the original entry at open and publishes only
+if it still matches. Use `xb` to require absence. Append stages the existing
+contents too. Allow one writer per path and at most 64 MiB per staged file.
+Use private temporary storage for plaintext spools and budget memory for
+the complete file at publication.
+
+Aborting the transaction body discards staged bytes. Commit publishes
+files in order. Earlier successes remain visible if a later file fails.
+A lost response may mean the change already took effect. Check the
+destination uncached before deciding how to proceed. Never replay an
+append blindly. Upload counts alone cannot confirm publication.

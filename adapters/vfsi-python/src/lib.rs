@@ -3025,6 +3025,51 @@ impl NfsClient {
         })
     }
 
+    #[cfg(feature = "seaweedfs")]
+    fn seaweed_snapshot(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        exclusive: bool,
+    ) -> PyResult<seaweed::Snapshot> {
+        self.with_fs(py, move |fs| {
+            let guard = fs
+                .seaweed_writer()?
+                .snapshot_for_write(&path, exclusive)
+                .map_err(|e| to_py_err(e, Some(&path), None))?;
+            Ok(seaweed::Snapshot {
+                pid: std::process::id(),
+                guard: Mutex::new(Some(guard)),
+            })
+        })
+    }
+
+    #[cfg(feature = "seaweedfs")]
+    fn seaweed_publish(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        snapshot: Py<seaweed::Snapshot>,
+        data: Vec<u8>,
+    ) -> PyResult<()> {
+        self.with_mutation(py, true, move |fs| {
+            let snapshot = snapshot.get();
+            if snapshot.pid != std::process::id() {
+                return Err(PyConnectionError::new_err("inherited SeaweedFS write"));
+            }
+            let guard = snapshot
+                .guard
+                .lock()
+                .map_err(lock_err)?
+                .take()
+                .ok_or_else(|| PyValueError::new_err("publication already attempted"))?;
+            match fs.seaweed_writer()?.publish_snapshot(&path, guard, &data) {
+                Ok(()) => Ok(()),
+                Err(err) => Python::attach(|py| Err(to_py_op_err(py, Some(&path), None, err)?)),
+            }
+        })
+    }
+
     /// Write files at offset 0 (creating them) through `VectorBackend::vwrite_impl`;
     /// with `truncate=True` each file is truncated before its data is written.
     /// A vector batch may span multiple protocol requests.
@@ -3902,6 +3947,11 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
 
 // Protocol inspection belongs to the bindings, outside the native operation contracts.
 trait BindingBackend: vfsi_sync::backend::VectorBackend {
+    #[cfg(feature = "seaweedfs")]
+    fn seaweed_writer(&mut self) -> PyResult<&mut vfsi_seaweedfs::SeaweedFs> {
+        Err(PyValueError::new_err("requires a SeaweedFS client"))
+    }
+
     #[cfg(all(feature = "nfs", target_os = "linux"))]
     fn attach_read_cache(&mut self, _: vfsi_cache::integration::Engine) -> bool {
         false

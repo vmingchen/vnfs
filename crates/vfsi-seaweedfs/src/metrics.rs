@@ -27,6 +27,22 @@ pub struct Snapshot {
     pub filer: u64,
     /// HTTP GETs submitted to volume servers.
     pub volume: u64,
+    /// Chunk uploads attempted after volume assignment.
+    pub upload_attempts: u64,
+    /// Plaintext bytes accepted by volumes, including unpublished data.
+    pub upload_bytes: u64,
+    /// Chunk uploads without a valid receipt.
+    pub upload_errors: u64,
+    /// Unpublished chunks scheduled for best-effort removal.
+    pub discard_attempts: u64,
+    /// Removal requests acknowledged by the volume server.
+    pub discard_confirmed: u64,
+    /// CreateEntry calls submitted, including attribute changes.
+    pub publications: u64,
+    /// Conditional publications refused because the previous version changed.
+    pub publication_conflicts: u64,
+    /// Publication responses with uncertain commit status.
+    pub publication_unknown: u64,
     /// Completed backend batches of range or whole-file reads.
     pub read_batches: u64,
     /// Total number of inputs across completed read batches.
@@ -66,6 +82,14 @@ pub struct Snapshot {
 pub(crate) struct Counters {
     pub filer: AtomicU64,
     pub volume: AtomicU64,
+    pub upload_attempts: AtomicU64,
+    pub upload_bytes: AtomicU64,
+    pub upload_errors: AtomicU64,
+    pub discard_attempts: AtomicU64,
+    pub discard_confirmed: AtomicU64,
+    pub publications: AtomicU64,
+    pub publication_conflicts: AtomicU64,
+    pub publication_unknown: AtomicU64,
     pub read_batches: AtomicU64,
     pub read_items: AtomicU64,
     pub read_errors: AtomicU64,
@@ -113,6 +137,14 @@ impl Metrics {
         Snapshot {
             filer: self.0.filer.load(Relaxed),
             volume: self.0.volume.load(Relaxed),
+            upload_attempts: self.0.upload_attempts.load(Relaxed),
+            upload_bytes: self.0.upload_bytes.load(Relaxed),
+            upload_errors: self.0.upload_errors.load(Relaxed),
+            discard_attempts: self.0.discard_attempts.load(Relaxed),
+            discard_confirmed: self.0.discard_confirmed.load(Relaxed),
+            publications: self.0.publications.load(Relaxed),
+            publication_conflicts: self.0.publication_conflicts.load(Relaxed),
+            publication_unknown: self.0.publication_unknown.load(Relaxed),
             read_batches: self.0.read_batches.load(Relaxed),
             read_items: self.0.read_items.load(Relaxed),
             read_errors: self.0.read_errors.load(Relaxed),

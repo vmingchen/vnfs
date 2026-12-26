@@ -38,7 +38,7 @@ default features to omit NFS and its native build dependencies.
 ## Read-only pilot
 
 Follow the [migration and qualification guide](PILOT.md) before deployment.
-For Python, use the [read-only fsspec adapter](https://github.com/vmingchen/vnfs/tree/main/adapters/vseaweedfs).
+For Python, use the [fsspec adapter](https://github.com/vmingchen/vnfs/tree/main/adapters/vseaweedfs).
 
 Start with an immutable sample on a trusted network. Use a **server-side
 read-only identity or export** where available. The client guard applies to
@@ -120,8 +120,8 @@ Use `Atomic` only when the filer store guarantees a transaction covering
 the entire move. The client cannot detect that property. Other stores
 can expose partial moves. Use a stable namespace and coordinate writers.
 New symbolic links store up to 4,095 bytes of literal UTF-8 text. This client never follows them,
-but a different mount can. Hard links and explicit attribute updates
-are unsupported. The write limits below also apply to streamed files.
+but a different mount can. The backend rejects hard links.
+See [metadata limits](#conditional-publication-and-metadata) for explicit attributes. The write limits below also apply to streamed files.
 
 ### Encrypted transport
 
@@ -163,6 +163,39 @@ trusts the filer to select endpoints. Limit network egress separately
 and use trusted DNS. Addresses must be host:port pairs, with brackets
 around IPv6 literals. Use decimal ports from 1 to 65535 without leading
 zeros. Filer and volume tokens are limited to 8192 visible ASCII bytes.
+
+### Conditional publication and metadata
+
+To stage a file locally, capture its destination before producing the bytes.
+Use the same client for both calls and keep the snapshot private.
+
+```rust
+use std::path::Path;
+use vfsi_seaweedfs::SeaweedFs;
+
+fn publish() -> Result<(), Box<dyn std::error::Error>> {
+    // Take ownership of a fresh, unshared test connection.
+    let client = SeaweedFs::connect("127.0.0.1:18888")?;
+    let mut fs = client.into_inner().map_err(|_| "shared client")?;
+    let path = Path::new("report.csv");
+    let guard = fs.snapshot_for_write(path, false)?;
+    fs.publish_snapshot(path, guard, b"name,score\nAda,42\n")?;
+    Ok(())
+}
+```
+
+Pass `true` to require a new file. Publication consumes the snapshot and
+checks the entry again at the filer. New files start with mode 0600.
+The limit is 64 MiB. Changes that restore an identical entry may go
+undetected. Reconcile an unknown outcome before starting another write.
+
+Use attribute operations to set permissions, numeric owner and group,
+or access and modification times on files and directories. Truncating a
+regular file clips overlapping chunks and extending it creates a sparse
+tail. An open file needs write access to change its length. Symlink
+updates require no-follow and support only ownership and timestamps.
+Hard-linked entries are unsupported. Stored permissions do not enforce
+access control on the filer.
 
 ### Experimental authenticated writes
 
@@ -409,7 +442,7 @@ strict freshness.
 - Tested with SeaweedFS 4.59 and [8eb6bf603](https://github.com/seaweedfs/seaweedfs/commit/8eb6bf603492d81c787660841faf3802811eb7c5).
   Use a trusted, homogeneous cluster with batch lookups
   and reachable volume servers. Writable clients also require IF_ENTRY_EQUAL,
-  metadata events, unencrypted storage, rename-noreplace support and
+  metadata events, rename-noreplace support and
   enforcement of `require_no_ttl` on both `AssignVolume` and `CreateEntry`.
   The client checks the cipher setting and, for writable clients, the rename
   capability at connection time. Verify TTL enforcement separately before
@@ -421,13 +454,15 @@ strict freshness.
   verifies all gzip members, retaining only the requested bytes. Both
   encoded and decoded chunks must fit within 64 MiB for gzip. Mixed inline
   and chunk data, remote chunks, symlink traversal, hard-link creation and
-  attribute updates are outside this version.
+  writes to linked entries are outside this version.
   Root metadata for `/` is synthetic. Each read or write transfers at most
   64 MiB. Use ranges for larger files. Ordinary chunk-backed files support
   append and positional writes without reading existing data. A partial
   update involving inline content, manifests or more than 4,096 descriptors
   rebuilds the file and requires both sizes to fit within 64 MiB. Copies
-  also have a 64 MiB destination limit.
+  stream through 16 MiB windows and publish once. The destination must
+  fit in 4,096 chunk descriptors, including the retained prefix. A failed
+  copy can leave orphaned uploads. Keep the source stable during a copy.
 - Reads expand nested chunk manifests only for the requested range and
   honor truncation at each level. A read allows 16 levels, 256 manifests,
   65,536 chunk descriptors and 8 MiB of decoded manifest data. Each

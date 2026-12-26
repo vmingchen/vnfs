@@ -5653,19 +5653,23 @@ class _DeferredWriteFile:
     _events = count(1)
 
     def __init__(self, fs, path, mode="wb", *, create_parents=False):
-        if not fs._native_has_create_permissions:
-            raise ImportError(
-                "transactional writes require native private-create support; "
-                "upgrade nfs4fs or vsmb alongside vfsi-fsspec"
-            )
-        permission_capability = getattr(fs._native_module, "CAP_POSIX_METADATA", 0)
-        if not permission_capability or not (
-            fs._client.capabilities() & permission_capability
-        ):
-            raise NotImplementedError(
-                "transactional writes require backend private-create and "
-                "POSIX permission support"
-            )
+        # Some backends can conditionally publish a private local spool
+        # directly, without exposing a temporary name in the remote directory.
+        stage = getattr(type(fs), "_stage_local_write", None)
+        if stage is None:
+            if not fs._native_has_create_permissions:
+                raise ImportError(
+                    "transactional writes require native private-create support; "
+                    "upgrade nfs4fs or vsmb alongside vfsi-fsspec"
+                )
+            permission_capability = getattr(fs._native_module, "CAP_POSIX_METADATA", 0)
+            if not permission_capability or not (
+                fs._client.capabilities() & permission_capability
+            ):
+                raise NotImplementedError(
+                    "transactional writes require backend private-create and "
+                    "POSIX permission support"
+                )
         self.fs = fs
         self.path = path  # internal path
         self.mode = mode
@@ -5692,8 +5696,14 @@ class _DeferredWriteFile:
             # Keep the staging component independent of the destination length;
             # a valid NAME_MAX-sized basename must still be writable atomically.
             self.temp_path = posixpath.join(parent, f".nfs4fs-txn-{uuid.uuid4().hex}")
+            self._local_stage = stage(fs, path, mode) if stage else None
             if "a" in mode and self._run_scalar(fs.exists, path):
-                fs._copy_remote_to_fileobj(path, self._spool)
+                if self._local_stage is None:
+                    fs._copy_remote_to_fileobj(path, self._spool)
+                else:
+                    fs._copy_remote_to_fileobj(
+                        path, self._spool, max_bytes=self._local_stage.max_bytes
+                    )
                 self._spool.seek(0, io.SEEK_END)
             stack.pop_all()
 
@@ -5843,7 +5853,7 @@ class _DeferredWriteFile:
                 raise
 
     def prepare(self):
-        """Upload to a same-directory temporary file without exposing target."""
+        """Prepare local or remote staging without publishing the target."""
         self._check_staging_state()
         if self._discard_pending:
             self.discard()
@@ -5852,6 +5862,15 @@ class _DeferredWriteFile:
             return
         self._finish_wrapper()
         self._check_staging_state()
+        if self._local_stage is not None:
+            self._local_stage.prepare(self._spool)
+            if self._create_parents or self.fs.auto_mkdir:
+                self._run_scalar(
+                    self.fs._ensure_dirs, [posixpath.dirname(self.path) or "/"]
+                )
+            self._closed = True
+            self._prepared = True
+            return
         if "x" in self.mode and self._run_scalar(self.fs.exists, self.path):
             raise FileExistsError(errno.EEXIST, "File exists", self.path)
         try:
@@ -5930,6 +5949,11 @@ class _DeferredWriteFile:
     @staticmethod
     def _check_writers(files, history):
         pending = [file for file in files if file._pending_publication]
+        if pending and pending[0]._local_stage is not None:
+            # Each guarded publication expects the original destination.
+            # Two snapshots of one path cannot both be published reliably.
+            if len({file.path for file in pending}) != len(pending):
+                raise ValueError("conditional publication requires one writer per path")
         appends = [file for file in pending if file._snapshot_at]
         if not appends:
             return
@@ -6032,6 +6056,18 @@ class _DeferredWriteFile:
             namespace=True,
             follow_final=False,
         ):
+            if pending[0][1]._local_stage is not None:
+                for index, file in pending:
+                    if not file._published:
+                        _DeferredWriteFile._record_publication([file])
+                        try:
+                            file._local_stage.publish(file._spool)
+                        except (OSError, NotImplementedError) as error:
+                            file._label_publication_error(error, index)
+                            raise
+                        file._published = True
+                    file.discard()
+                return
             # Preserve input order and vectorize contiguous overwriting renames.
             # LINK publishes a staged exclusive create atomically without replacing
             # an existing destination, including a dangling symlink.
@@ -6279,6 +6315,7 @@ class VfsiFileSystem(AbstractFileSystem):
     transaction_type = _VfsiTransaction
     _native_module = None
     _backend_options = None
+    _stage_local_write = None
     _observer_factory = None
     _supported_backends = frozenset({"nfs", "smb", "dummy"})
     _default_dir_mode = 0o755

@@ -77,6 +77,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs.attrs("denied").unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
+    fs.replace("resized", &data)?;
+    fs.truncate("resized", 7)?;
+    fs.truncate("resized", 12)?;
+    let mut expected = data[..7].to_vec();
+    expected.resize(12, 0);
+    assert_eq!(fs.read("resized")?, expected);
     fs.replace("source", &data)?;
     fs.tree_builder("report")
         .add_file("docs/title", b"Summary")

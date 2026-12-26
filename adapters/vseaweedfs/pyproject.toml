@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vseaweedfs"
 version = "0.1.0"
-description = "Read-only vectorized access to SeaweedFS with fsspec"
+description = "Vectorized access to SeaweedFS with fsspec"
 keywords = ["vfsi","seaweedfs","fsspec"]
 requires-python = ">=3.9"
 readme = "README.md"

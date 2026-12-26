@@ -471,6 +471,7 @@ pub(crate) fn size(e: &Entry) -> u64 {
             end.max(c.size.saturating_add_signed(c.offset))
         })
 }
+#[cfg(test)]
 pub(crate) fn check_file(e: &Entry) -> IoResult<()> {
     validate(e, false)
 }
@@ -1252,6 +1253,66 @@ impl Remote {
         results.into_iter().map(Option::unwrap).collect()
     }
 
+    // Use a single pinned source and one destination compare-and-swap. Never
+    // share physical chunks between files: deleting either file frees them.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn upload_copy(
+        &self,
+        path: &str,
+        ts: i64,
+        inline: &[u8],
+        source: &Object,
+        start: u64,
+        at: u64,
+        length: u64,
+        retained: usize,
+    ) -> IoResult<Vec<Upload>> {
+        const PART: u64 = 4 << 20;
+        let limit = self.policy.max_bytes.min(16 << 20) as u64;
+        // Keep each full window aligned to part boundaries when possible.
+        let window = if limit >= PART {
+            limit / PART * PART
+        } else {
+            limit
+        };
+        let count = length.div_ceil(window.min(PART))
+            + (inline.len() as u64).div_ceil(PART)
+            + retained as u64;
+        if count > 4096 {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        let mut uploaded = self.upload_parts(path, inline, ts, 0).await?;
+        let mut offset = 0;
+        while offset < length {
+            let n = (length - offset).min(window) as usize;
+            let next = async {
+                let bytes = self
+                    .read_with(
+                        &self.bulk,
+                        source,
+                        start + offset,
+                        n,
+                        self.policy.concurrency,
+                    )
+                    .await?;
+                if bytes.len() != n {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                self.upload_parts(path, &bytes, ts, at + offset).await
+            }
+            .await;
+            match next {
+                Ok(parts) => uploaded.extend(parts),
+                Err(error) => {
+                    self.discard(uploaded.into_iter().map(|p| p.grant)).await;
+                    return Err(error);
+                }
+            }
+            offset += n as u64;
+        }
+        Ok(uploaded)
+    }
+
     pub(super) async fn upload_parts(
         &self,
         path: &str,
@@ -1294,11 +1355,17 @@ impl Remote {
     // filer refusal. Never clean up after an ambiguous CreateEntry.
     pub(super) async fn discard(&self, grants: impl IntoIterator<Item = Grant>) {
         let cleanup = stream::iter(grants).for_each_concurrent(4, |grant| async move {
+            metrics::count(&self.metrics, |c| &c.discard_attempts);
             if let Ok(req) = grant
                 .authorize(http::Request::delete(&grant.url))
                 .and_then(|r| r.body(Full::default()).map_err(IoError::other))
+                && self
+                    .uploads
+                    .request(req)
+                    .await
+                    .is_ok_and(|response| response.status().is_success())
             {
-                let _ = self.uploads.request(req).await;
+                metrics::count(&self.metrics, |c| &c.discard_confirmed);
             }
         });
         let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
@@ -1345,12 +1412,20 @@ impl Remote {
             url: volume_uri(&self.small, &loc.url, &fid(&chunk)?)?.to_string(),
             token: a.auth,
         };
+        metrics::count(&self.metrics, |c| &c.upload_attempts);
         if let Err(e) = tokio::time::timeout(RPC_TIMEOUT, self.put_part(&grant, payload))
             .await
             .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
         {
+            metrics::count(&self.metrics, |c| &c.upload_errors);
             self.discard([grant]).await;
             return Err(e);
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics
+                .0
+                .upload_bytes
+                .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(Upload {
             chunk,
