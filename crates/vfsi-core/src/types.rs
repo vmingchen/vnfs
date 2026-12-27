@@ -1061,27 +1061,28 @@ impl DirEntry {
         if entries.len() < 2 {
             return;
         }
-        // For siblings with an identical raw prefix, compare just the last
-        // component without parsing both paths again at every comparison.
+        // With a common byte prefix and one normal component after it,
+        // whole paths sort exactly like filenames. Parse only the first path.
         #[cfg(unix)]
-        {
-            fn prefix(entry: &DirEntry) -> Option<&[u8]> {
+        if let Some(first) = entries[0].file_name()
+            && let Some(parent) = entries[0]
+                .path
+                .as_os_str()
+                .as_encoded_bytes()
+                .strip_suffix(first.as_encoded_bytes())
+            && entries[1..].iter().all(|entry| {
                 entry
                     .path
                     .as_os_str()
                     .as_encoded_bytes()
-                    .strip_suffix(entry.file_name()?.as_encoded_bytes())
-            }
-            if let Some(parent) = prefix(&entries[0])
-                && entries[1..].iter().all(|e| prefix(e) == Some(parent))
-            {
-                let start = parent.len();
-                entries.sort_by(|a, b| {
-                    a.path.as_os_str().as_encoded_bytes()[start..]
-                        .cmp(&b.path.as_os_str().as_encoded_bytes()[start..])
-                });
-                return;
-            }
+                    .strip_prefix(parent)
+                    .is_some_and(|name| {
+                        !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/')
+                    })
+            })
+        {
+            entries.sort_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+            return;
         }
         entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     }
