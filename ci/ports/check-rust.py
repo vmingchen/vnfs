@@ -11,7 +11,7 @@ import tempfile
 
 def use_development_vnfs(manifest, root):
     text, count = re.subn(
-        r'(?m)^(vnfs\s*=\s*\{\s*)version\s*=\s*"[^"]+"',
+        r'(?m)^(vnfs\s*=\s*\{\s*)(?:version\s*=\s*"[^"]+"|path\s*=\s*"\.\./\.\./vnfs/crates/vnfs")',
         lambda match: match[1] + 'path = ' + json.dumps(str(root / 'crates/vnfs')),
         manifest.read_text(),
     )
@@ -60,7 +60,7 @@ def main():
             for expression in [['-printf', '%p %i %m %n %s\\n'], ['-maxdepth', '0'],
                                ['-depth'], ['-name', 'sub', '-prune', '-o', '-print'], ['-size', '4c']]:
                 outputs = []
-                for mode in ['off', 'dummy']:
+                for mode in ['off', 'local']:
                     result = subprocess.run([str(binary), str(fixture), *expression],
                         env=dict(env, LC_ALL='C', VNFS_IMPL=mode), capture_output=True, check=True)
                     outputs.append(sorted(result.stdout.splitlines()))

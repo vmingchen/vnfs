@@ -1697,6 +1697,9 @@ class EcosystemBaselineTests(unittest.TestCase):
         import tomllib
         dep = tomllib.loads(manifest.read_text())['vnfs']
         self.assertEqual(dep, {'path': str(self.root / 'crates/vnfs'), 'features': ['posix'], 'optional': True})
+        manifest.write_text('vnfs = { path = "../../vnfs/crates/vnfs", features = ["posix"] }\n')
+        retarget(manifest, self.root)
+        self.assertEqual(tomllib.loads(manifest.read_text())['vnfs']['path'], str(self.root / 'crates/vnfs'))
         with self.assertRaisesRegex(ValueError, 'exactly one'):
             retarget(manifest, self.root)
 

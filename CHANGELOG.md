@@ -6,11 +6,14 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 ## Unreleased
 
 - C ABI v4 requires rebuilding consumers. Replace `vfsi_read_paths` and
-  `vfsi_read_paths_with_limit` with `vfsi_read_paths_each`. Pass `SIZE_MAX`
+  `vfsi_read_paths_with_limit` with `vfsi_vread_each`. Pass `SIZE_MAX`
   for unrestricted limits. Use the input index to recover the path and inspect
   per-file statuses. Replace `vfsi_nfs_open_mount(host, mount, out)` with
   `vfsi_nfs_open_mount_export(host, "/", mount, out)`. Use the ABI version
   and required function pointers in place of SDK feature macros.
+  Replace `vfsi_dummy_open` and `vfsi_dummy_open_mount` with `vfsi_local_open`
+  and `vfsi_local_open_mount`. Use `vfsi_vlist` for shallow vector listings,
+  selecting child cursors and object identities independently.
 
 - Opt into Rust read-ahead, header, byte-range, snapshot, block and listing
   caches on direct Linux NFS

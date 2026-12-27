@@ -276,8 +276,24 @@ for ordinary paths. Supply a cursor array and `VFSI_LIST_CHILDREN` to retain
 selected subdirectories for later descent. Free unused children with
 `vfsi_dir_cursor_free`. Add `VFSI_LIST_IDENTITIES` when rows need borrowed
 identities from the same listing. Both flags are independent. A listing error
-before delivery lets applications use their existing
-path-based or POSIX fallback.
+before delivery lets applications fall back to a native scan.
+
+### Keep directory entries after a listing
+
+Include `vfsi_snapshot.h` and call `vfsi_vsnapshot` to keep a bounded group
+of shallow listings. Each directory owns a row array and a compact name buffer.
+Read a name with `vfsi_snapshot_name`, move a selected directory's cursor with
+`vfsi_snapshot_take`, and release each directory with `vfsi_snapshot_free`.
+The helper discards the entire group on errors or incomplete delivery.
+
+### Prefetch from existing metadata
+
+Include `vfsi_prefetch.h` and call `vfsi_vprefetch_entries` with an entry
+selector and a content callback. The helper skips unknown sizes, special files
+and files over budget. Successful callbacks use the original index. Supply
+distinct remaining-byte and delivered-count outputs. Reuse the remaining
+budget across groups and keep ordinary reads available for misses. Paths can
+change between listing and reading.
 
 ## Independent I/O outcomes (optional symbols)
 
@@ -303,20 +319,3 @@ filehandle and version evidence. Stream and path reads bypass this cache.
 Concurrent external writes can yield mixed data until reopen. The store
 starts cold on every session, trusts local storage and has no checksums.
 See [vfsi-cache](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-cache).
-
-### Keep directory entries after a listing
-
-Include `vfsi_snapshot.h` and call `vfsi_vsnapshot` to keep a bounded group
-of shallow listings. Each directory owns a row array and a compact name buffer.
-Read a name with `vfsi_snapshot_name`, move a selected directory's cursor with
-`vfsi_snapshot_take`, and release each directory with `vfsi_snapshot_free`.
-The helper discards the entire group on errors or incomplete delivery.
-
-### Prefetch from existing metadata
-
-Include `vfsi_prefetch.h` and call `vfsi_vprefetch_entries` with an entry
-selector and a content callback. The helper skips unknown sizes, special files
-and files over budget. Successful callbacks use the original index. Supply
-distinct remaining-byte and delivered-count outputs. Reuse the remaining
-budget across groups and keep ordinary reads available for misses. Paths can
-change between listing and reading.

@@ -35,10 +35,10 @@ vsmb = { version = "0.1.18", revision = "38db574dd4a16b5cde72966c3a8b460834ea6cb
 vsmbfs = { version = "0.1.17", revision = "38db574dd4a16b5cde72966c3a8b460834ea6cb7" }
 
 [ports]
-coreutils = "1d89eadf5dadf2127f5c4dbda14a3ca6c3e5a1e6"
-findutils = "3299a33b8840f965c27ae078902ccd5f6e21b684"
-git = "3ba3ff299b51a41b38b3312d7098ab53c9187314"
-rsync = "52278499c38a0dc1e04a6e2f132da9a061483ca0"
+coreutils = "298daaea7333e4c3f8f8b5ec7e4541e4db33b7f2"
+findutils = "08e0252e17c986ccb0cc1f62a0c9dad1cc083ec7"
+git = "87679d93f72450de70b820ce73300c31724cb738"
+rsync = "96084eaa4722d39592fb810b2b97c1bfc97c063b"
 
 [unreleased]
 python = ["vseaweedfs"]

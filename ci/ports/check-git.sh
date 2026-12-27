@@ -35,7 +35,7 @@ printf 'vfsi port smoke\n' >"$fixture/input"
 git -C "$fixture" add input
 git -C "$fixture" commit --quiet -m smoke
 
-VFSI_IMPL=dummy \
+VFSI_IMPL=local \
 VFSI_LIBRARY="$library" \
 VFSI_ROOT="$fixture" \
 VFSI_MOUNT="$fixture" \

@@ -31,7 +31,7 @@ mkdir "$fixture"
 mkdir -p "$fixture/source" "$fixture/destination"
 printf 'vfsi port smoke\n' >"$fixture/source/input"
 
-VFSI_IMPL=dummy \
+VFSI_IMPL=local \
 VFSI_LIBRARY="$library" \
 VFSI_ROOT="$fixture" \
 VFSI_MOUNT="$fixture" \
