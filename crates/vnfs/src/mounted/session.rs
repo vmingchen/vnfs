@@ -18,6 +18,25 @@ pub enum Backend {
     Nfs,
 }
 
+impl Backend {
+    /// Read the explicit `VNFS_IMPL` selection used by command-line ports.
+    ///
+    /// Only `nfs` and `local` (also spelled `dummy`) enable a session.
+    /// Missing, non-Unicode, `off` and unknown values leave the native path active.
+    /// Opening a session directly never consults this variable.
+    pub fn from_env() -> Option<Self> {
+        Self::selection(&std::env::var("VNFS_IMPL").ok()?)
+    }
+
+    fn selection(value: &str) -> Option<Self> {
+        match value {
+            "local" | "dummy" => Some(Self::Local),
+            "nfs" => Some(Self::Nfs),
+            _ => None,
+        }
+    }
+}
+
 enum Root {
     Local { fs: Posix, paths: PathMapper },
     Nfs(Box<NfsMountSession>),
@@ -160,6 +179,17 @@ mod tests {
     use crate::directory::Attributes;
     use crate::files::ScalarExt;
     use std::io;
+    #[test]
+    fn backend_selection_is_opt_in() {
+        assert_eq!(Backend::selection("nfs"), Some(Backend::Nfs));
+        for value in ["local", "dummy"] {
+            assert_eq!(Backend::selection(value), Some(Backend::Local));
+        }
+        for value in ["off", "", "NFS", "auto", "local "] {
+            assert_eq!(Backend::selection(value), None);
+        }
+    }
+
     #[test]
     fn symlink_operand_uses_parent_session() {
         let root = tempfile::tempdir().unwrap();
