@@ -299,6 +299,40 @@ packed_flags!(WalkFlags, u8, 0,
     same_file_system set_same_file_system 6,
 );
 
+/// Entry and path-byte limits for a walk. Unspecified dimensions are unlimited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct WalkBudget {
+    pub(super) entries: usize,
+    pub(super) bytes: usize,
+}
+
+impl Default for WalkBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WalkBudget {
+    /// Start with both limits explicitly unlimited.
+    pub const fn new() -> Self {
+        Self {
+            entries: usize::MAX,
+            bytes: usize::MAX,
+        }
+    }
+    /// Limit directory entries, including directories.
+    pub const fn with_max_entries(mut self, entries: usize) -> Self {
+        self.entries = entries;
+        self
+    }
+    /// Limit the combined length of the entries' paths.
+    pub const fn with_max_path_bytes(mut self, bytes: usize) -> Self {
+        self.bytes = bytes;
+        self
+    }
+}
+
 /// Choose [`Self::shallow`] for immediate children or [`Self::tree`] for descendants.
 /// Use [`Self::new`] to reuse an existing listing policy.
 /// Sorting, lifecycle events, and depth-first policies buffer one bounded
@@ -315,6 +349,7 @@ packed_flags!(WalkFlags, u8, 0,
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[must_use = "configuration and requests have no effect until used"]
 pub struct WalkOptions {
+    pub(super) peak: Option<WalkBudget>,
     listing: ListDirOptions,
     flags: WalkFlags,
     min_depth: usize,
@@ -360,6 +395,21 @@ impl WalkOptions {
         self
     }
 
+    /// Replace both cumulative listing limits. Client defaults apply until overridden.
+    pub const fn with_total_budget(self, budget: WalkBudget) -> Self {
+        self.with_max_entries(budget.entries)
+            .with_max_path_bytes(budget.bytes)
+    }
+
+    /// Bound the pending DFS entries and their path bytes, including pending
+    /// postorder visits. Consuming entries releases capacity for later listings.
+    /// This selects buffered walking and leaves the cumulative limits intact.
+    /// For long walks use `.with_total_budget(WalkBudget::new())` as well.
+    pub const fn with_peak_budget(mut self, budget: WalkBudget) -> Self {
+        self.peak = Some(budget);
+        self
+    }
+
     /// Override the client's entry budget.
     pub const fn with_max_entries(mut self, entries: usize) -> Self {
         self.listing = self.listing.with_max_entries(entries);
@@ -395,6 +445,7 @@ impl WalkOptions {
         Self {
             listing,
             flags: WalkFlags(0),
+            peak: None,
             min_depth: 0,
             max_entry_depth: None,
             max_open: None,
@@ -487,7 +538,10 @@ impl WalkOptions {
         self.max_open
     }
     pub(super) fn buffered(self) -> bool {
-        self.flags != WalkFlags(0) || self.max_entry_depth.is_some() || self.max_open.is_some()
+        self.peak.is_some()
+            || self.flags != WalkFlags(0)
+            || self.max_entry_depth.is_some()
+            || self.max_open.is_some()
     }
     pub const fn enter_leave(self) -> bool {
         self.flags.enter_leave()

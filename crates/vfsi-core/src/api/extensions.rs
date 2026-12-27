@@ -1176,7 +1176,10 @@ pub trait VfsiExt: Vfsi {
     /// listing still produces a Leave after Enter. A failed link lookup produces
     /// neither event. Events are never replayed.
     ///
-    /// Root metadata failures, transport/invalid replies, quota failures, and
+    /// With a peak budget and explicitly unlimited totals, a directory too large
+    /// to stage is also reported before any child is visited. The caller may
+    /// process its children independently and continue with the next sibling.
+    /// Root metadata failures, transport/invalid replies, cumulative quota failures, and
     /// visitor errors remain terminal. The default walk method still fails on
     /// the first error. This workflow buffers bounded directories for recovery.
     fn walk_with_errors(

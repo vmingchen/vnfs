@@ -139,7 +139,8 @@ pub mod directory {
         AttrsOptions, CreateDirOp, CursorListing, DepthLimit, DirectoryCursor, DirectoryListing,
         DirectoryPage, ListDirControl, ListDirOptions, OpenedDir, RemoveMode, RemoveOptions,
         RenameGuard, RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, TreeBuildMode,
-        TreeBuilder, TreeEntry, TreeOptions, WalkControl, WalkEvent, WalkEventKind, WalkOptions,
+        TreeBuilder, TreeEntry, TreeOptions, WalkBudget, WalkControl, WalkEvent, WalkEventKind,
+        WalkOptions,
     };
     pub use vfsi_core::{
         AttrMask as Attributes, Attrs, DirEntry, FsObjHandle, FsObjId, Permissions,

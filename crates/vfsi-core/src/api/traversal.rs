@@ -81,7 +81,12 @@ pub(super) fn walk_events_with_errors(
     walk_configured(
         root,
         options,
-        sort_by_name,
+        Order {
+            sorted: sort_by_name,
+            peak: None,
+            leave_from: Some(0),
+            charge_descent: false,
+        },
         |_| Ok(()),
         |event, opts| read_dir(event.entry.path(), opts),
         callback,
@@ -99,10 +104,17 @@ fn recoverable(error: &std::io::Error) -> bool {
         ) || crate::internal::errors::to_errno(error) == libc::ELOOP)
 }
 
+pub(super) struct Order {
+    pub sorted: bool,
+    pub peak: Option<super::WalkBudget>,
+    pub charge_descent: bool,
+    pub leave_from: Option<usize>,
+}
+
 pub(super) fn walk_configured(
     root: DirEntry,
     options: ListDirOptions,
-    sort_by_name: bool,
+    order: Order,
     mut prepare: impl FnMut(&mut WalkEvent) -> IoResult<()>,
     mut read_dir: impl FnMut(&WalkEvent, ListDirOptions) -> IoResult<Vec<DirEntry>>,
     mut callback: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
@@ -124,7 +136,15 @@ pub(super) fn walk_configured(
         entry: root,
         depth: 0,
     }];
+    let mut pending_bytes = 0usize;
+    let peak = order.peak.unwrap_or_default();
+    let peak_recovery = order.peak.is_some()
+        && options.max_entries() == Some(usize::MAX)
+        && options.max_path_bytes() == Some(usize::MAX);
     while let Some(mut event) = pending.pop() {
+        if event.depth != 0 || event.kind == WalkEventKind::Leave {
+            pending_bytes -= event.entry.path().as_os_str().len();
+        }
         if event.kind != WalkEventKind::Leave
             && let Err(error) = prepare(&mut event)
         {
@@ -139,23 +159,34 @@ pub(super) fn walk_configured(
         let decision = callback(&event)?;
         if decision == WalkControl::SkipSiblings {
             while pending.last().is_some_and(|next| next.depth == event.depth) {
-                pending.pop();
+                pending_bytes -= pending.pop().unwrap().entry.path().as_os_str().len();
             }
         }
         match decision {
             WalkControl::Stop => return Ok(TraversalCompletion::Stopped),
             decision if event.kind == WalkEventKind::Enter => {
                 event.kind = WalkEventKind::Leave;
+                let leave = order.leave_from.is_some_and(|depth| event.depth >= depth);
+                if leave {
+                    pending_bytes += event.entry.path().as_os_str().len();
+                    if pending.len() >= peak.entries || pending_bytes > peak.bytes {
+                        return Err(crate::internal::errors::file_too_large());
+                    }
+                }
                 if matches!(
                     decision,
                     WalkControl::SkipSubtree | WalkControl::SkipSiblings
                 ) {
-                    pending.push(event);
+                    if leave {
+                        pending.push(event);
+                    }
                     continue;
                 }
                 if event.depth > options.max_depth_or(Default::default()).get() {
                     if options.truncate_at_max_depth() {
-                        pending.push(event);
+                        if leave {
+                            pending.push(event);
+                        }
                         continue;
                     }
                     return Err(crate::internal::errors::with_context(
@@ -164,13 +195,42 @@ pub(super) fn walk_configured(
                         event.entry.path(),
                     ));
                 }
-                let remaining = budget.remaining_options(ListDirOptions::new());
+                // Entry-only recursive listings charge descent against cumulative
+                // path bytes, independently of pending entry storage.
+                if order.charge_descent && event.depth > 0 {
+                    budget.charge_path(event.entry.path()).map_err(|error| {
+                        crate::internal::errors::with_context(
+                            error,
+                            "walk_events",
+                            event.entry.path(),
+                        )
+                    })?;
+                }
+                let remaining = ListDirOptions::new()
+                    .with_max_entries(
+                        budget.remaining_entries().min(
+                            peak.entries
+                                .saturating_sub(pending.len() + usize::from(leave)),
+                        ),
+                    )
+                    .with_max_path_bytes(
+                        budget
+                            .remaining_path_bytes()
+                            .min(peak.bytes.saturating_sub(pending_bytes)),
+                    );
                 let mut entries = match read_dir(&event, remaining) {
                     Ok(entries) => entries,
-                    Err(error) if recoverable(&error) => {
+                    Err(error)
+                        if recoverable(&error)
+                            || (peak_recovery
+                                && crate::transport_kind(&error).is_none()
+                                && error.kind() == std::io::ErrorKind::FileTooLarge) =>
+                    {
                         match on_error(event.entry.path(), event.depth, error)? {
                             std::ops::ControlFlow::Continue(()) => {
-                                pending.push(event);
+                                if leave {
+                                    pending.push(event);
+                                }
                                 continue;
                             }
                             std::ops::ControlFlow::Break(()) => {
@@ -180,16 +240,45 @@ pub(super) fn walk_configured(
                     }
                     Err(error) => return Err(error),
                 };
+                let mut leaves = true;
+                let mut bytes = 0;
                 for entry in &entries {
+                    leaves &= !entry.attrs().is_dir() && !entry.attrs().is_symlink();
+                    bytes += entry.path().as_os_str().len();
                     budget.charge(entry.path()).map_err(|error| {
                         crate::internal::errors::with_context(error, "walk_events", entry.path())
                     })?;
                 }
-                if sort_by_name {
+                if entries.len() > remaining.max_entries_or(usize::MAX)
+                    || bytes > remaining.max_path_bytes_or(usize::MAX)
+                {
+                    return Err(crate::internal::errors::file_too_large());
+                }
+                if order.sorted {
                     DirEntry::sort_by_file_name(&mut entries);
                 }
                 let child_depth = event.depth + 1;
-                pending.push(event);
+                if leave {
+                    pending.push(event);
+                }
+                // Plain leaves cannot need directory preparation or link resolution.
+                // Consume them in order without moving the page onto the DFS stack.
+                if leaves {
+                    for entry in entries {
+                        match callback(&WalkEvent {
+                            kind: WalkEventKind::Entry,
+                            entry,
+                            depth: child_depth,
+                            path_is_symlink: false,
+                        })? {
+                            WalkControl::Stop => return Ok(TraversalCompletion::Stopped),
+                            WalkControl::SkipSiblings => break,
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                pending_bytes += bytes;
                 for entry in entries.into_iter().rev() {
                     let kind = if entry.attrs().is_dir() {
                         WalkEventKind::Enter

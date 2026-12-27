@@ -98,7 +98,7 @@ pub use replace::ReplaceOptions;
 mod write;
 pub use write::{WriteOp, WriteOptions};
 mod visit;
-pub use visit::{ListDirControl, ListDirOptions, WalkOptions};
+pub use visit::{ListDirControl, ListDirOptions, WalkBudget, WalkOptions};
 mod support;
 pub use support::{
     DEFAULT_DIRECTORY_MAX_ENTRIES, DEFAULT_DIRECTORY_MAX_PATH_BYTES,
@@ -162,7 +162,7 @@ pub mod prelude {
         FsObjHandle, IoError, IoResult, ListDirControl, ListDirOptions, OpenFlags, OpenOp,
         OpenedDir, OpenedFile, ReadOp, ReadOptions, ReadOutput, RemoveMode, RemoveOptions,
         RenameMode, ResourceLimits, SetAttrsOp, StreamChunk, StreamOptions, SyncMode, Target,
-        VResult, Vfsi, VfsiExt, WalkOptions, WriteOp, WriteOptions,
+        VResult, Vfsi, VfsiExt, WalkBudget, WalkOptions, WriteOp, WriteOptions,
     };
 }
 

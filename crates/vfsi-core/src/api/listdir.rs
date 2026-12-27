@@ -247,7 +247,6 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
     budget = budget
         .with_max_depth(crate::api::DepthLimit::unlimited())
         .with_truncate_at_max_depth(false);
-    let mut retained_bytes = 0usize;
     let seeds = std::cell::RefCell::new(std::collections::HashMap::<
         std::path::PathBuf,
         super::DirectoryCursor,
@@ -259,7 +258,13 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
     super::traversal::walk_configured(
         DirEntry::new(root.to_path_buf(), attrs),
         budget,
-        sorted,
+        super::traversal::Order {
+            sorted,
+            peak: presentation.peak,
+            charge_descent: !include_root && options.recursive(),
+            leave_from: (lifecycle || presentation.contents_first())
+                .then_some(presentation.min_depth().max(usize::from(!include_root))),
+        },
         |event| {
             let is_root = event.depth == 0;
             let resolve = if is_root {
@@ -310,17 +315,6 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
         },
         |event, remaining| {
             let path = event.entry.path();
-            // Match native recursive entry-mode accounting: child paths are
-            // charged once as entries and again when retained for descent.
-            if !include_root && options.recursive() && path != root {
-                retained_bytes = retained_bytes
-                    .checked_add(path.as_os_str().len())
-                    .ok_or_else(|| limit_error(path))?;
-            }
-            let bytes = remaining
-                .max_path_bytes_or(crate::api::DEFAULT_DIRECTORY_MAX_PATH_BYTES)
-                .checked_sub(retained_bytes)
-                .ok_or_else(|| limit_error(path))?;
             let cursor = seeds.borrow_mut().remove(path);
             // Only reopen through a symlink when the caller explicitly
             // followed it. Never follow a swapped final directory component.
@@ -331,7 +325,6 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
             let shallow = !options.recursive() && !inspect_root;
             let mut query = remaining
                 .with_recursive(false)
-                .with_max_path_bytes(bytes)
                 .with_fields(fields)
                 .with_required_fields(options.required_fields())
                 .with_allow_symlink_components(

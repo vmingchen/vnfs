@@ -368,3 +368,61 @@ fn cursor_limit_preserves_all_children_across_pages() {
         .with_max_open(NonZeroUsize::MIN);
     assert_eq!(paths(&fs, "/r", opts).unwrap(), expected);
 }
+
+#[test]
+fn peak_releases_consumed_entries_and_totals_remain_independent() {
+    use vnfs::directory::WalkBudget;
+    let tmp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(tmp.path()).unwrap();
+    fs.create_dir_all("/a/b").unwrap();
+    fs.write("/a/b/file", b"").unwrap();
+    let options = tree()
+        .with_total_budget(WalkBudget::new())
+        .with_peak_budget(WalkBudget::new().with_max_entries(1).with_max_path_bytes(9));
+    assert_eq!(
+        paths(&fs, "/", options).unwrap(),
+        ["/", "/a", "/a/b", "/a/b/file"]
+    );
+    assert_eq!(
+        paths(&fs, "/", options.with_include_root(false)).unwrap(),
+        ["/a", "/a/b", "/a/b/file"]
+    );
+    assert_eq!(
+        paths(
+            &fs,
+            "/a/b",
+            options.with_include_root(false).with_contents_first(true)
+        )
+        .unwrap(),
+        ["/a/b/file"]
+    );
+    for bounded in [
+        options.with_total_budget(WalkBudget::new().with_max_entries(3)),
+        options.with_peak_budget(WalkBudget::new().with_max_path_bytes(8)),
+        options.with_contents_first(true),
+    ] {
+        assert_eq!(
+            paths(&fs, "/", bounded).unwrap_err().kind(),
+            std::io::ErrorKind::FileTooLarge
+        );
+    }
+    fs.write("/a/other", b"").unwrap();
+    let mut seen = Vec::new();
+    let mut failed = Vec::new();
+    fs.walk_with_errors(
+        "/",
+        options,
+        |e| {
+            seen.push(e.entry.path().to_owned());
+            Ok(WalkControl::Continue)
+        },
+        |path, depth, err| {
+            assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge);
+            failed.push((path.to_owned(), depth));
+            Ok(ControlFlow::Continue(()))
+        },
+    )
+    .unwrap();
+    assert_eq!(seen, [Path::new("/"), Path::new("/a")]);
+    assert_eq!(failed, [(Path::new("/a").to_owned(), 1)]);
+}
