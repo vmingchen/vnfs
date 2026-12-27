@@ -291,6 +291,17 @@ impl<'a> OperandPaths<'a> {
 
     /// Preserve the exact operand for the root, including redundant separators.
     pub fn render(&self, path: &Path) -> IoResult<PathBuf> {
+        let suffix = self.relative(path)?;
+        if suffix.as_os_str().is_empty() {
+            return Ok(self.typed.to_owned());
+        }
+        Ok(self.join_suffix(suffix))
+    }
+
+    /// Validate a backend descendant without allocating a display path.
+    /// Returns an empty path for the operand itself. This is a lexical
+    /// check only and does not resolve symlinks.
+    pub fn relative<'p>(&self, path: &'p Path) -> IoResult<&'p Path> {
         // Wide listings usually contain direct children. For an exact byte
         // prefix and a single normal name, avoid two component iterators.
         #[cfg(unix)]
@@ -305,7 +316,7 @@ impl<'a> OperandPaths<'a> {
                 && !name.contains(&b'/')
                 && !name.contains(&0)
             {
-                return Ok(self.join_suffix(Path::new(OsStr::from_bytes(name))));
+                return Ok(Path::new(OsStr::from_bytes(name)));
             }
         }
         let suffix = path
@@ -318,10 +329,7 @@ impl<'a> OperandPaths<'a> {
         {
             return Err(IoError::from_raw_os_error(libc::EINVAL));
         }
-        if suffix.as_os_str().is_empty() {
-            return Ok(self.typed.to_owned());
-        }
-        Ok(self.join_suffix(suffix))
+        Ok(suffix)
     }
 
     fn join_suffix(&self, suffix: &Path) -> PathBuf {
@@ -337,6 +345,22 @@ impl<'a> OperandPaths<'a> {
 mod tests {
     use super::{PathMapper, terminal};
     use std::path::Path;
+
+    #[test]
+    fn operand_relative_validates_without_rendering() {
+        let mapper = super::OperandPaths::new(Path::new("./display"), Path::new("/root"));
+        for (path, suffix) in [
+            ("/root", ""),
+            ("/root/child", "child"),
+            ("/root/sub/name", "sub/name"),
+        ] {
+            assert_eq!(mapper.relative(Path::new(path)).unwrap(), Path::new(suffix));
+        }
+        for bad in ["/root-other/file", "/root/../file", "/root/a\0b"] {
+            assert!(mapper.relative(Path::new(bad)).is_err());
+            assert!(mapper.render(Path::new(bad)).is_err());
+        }
+    }
 
     #[test]
     fn nofollow_splits_the_final_component_without_erasing_directory_requirements() {
