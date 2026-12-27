@@ -260,6 +260,48 @@ fn writer_bridge_handles_short_writes_and_never_replays_failed_output() {
 }
 
 #[test]
+fn ordered_recovery_retains_only_undelivered_subtrees_in_visit_order() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    for p in ["/a", "/a/first", "/a/last", "/b"] {
+        fs.mkdir(p).unwrap();
+    }
+    fs.write("/a/first/file", b"x").unwrap();
+    let mut visited = vec![];
+    let failure = fs
+        .walk_ordered_recoverable(
+            "/",
+            ListDirOptions::new()
+                .with_max_entries(5)
+                .with_fields(Attributes::MODE),
+            |a, b| a.path().cmp(b.path()),
+            |_| true,
+            |listing, _| {
+                visited.push(listing.path);
+                Ok(WalkControl::Continue)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(visited, [Path::new("/"), Path::new("/a")]);
+    assert_eq!(failure.error.kind(), io::ErrorKind::FileTooLarge);
+    assert_eq!(
+        failure.remaining,
+        [Path::new("/a/first"), Path::new("/a/last"), Path::new("/b")]
+    );
+
+    let failure = fs
+        .walk_ordered_recoverable(
+            "/",
+            ListDirOptions::new().with_fields(Attributes::MODE),
+            |a, b| a.path().cmp(b.path()),
+            |_| true,
+            |_, _| Err(io::Error::other("output failed")),
+        )
+        .unwrap_err();
+    assert!(failure.remaining.is_empty());
+}
+
+#[test]
 fn ordered_walk_preserves_sorting_prunes_before_io_and_callbacks_are_unlocked() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();

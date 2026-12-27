@@ -164,9 +164,25 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
     fs: &F,
     root: &Path,
     presentation: super::WalkOptions,
-    mut order: Option<&mut Compare<'_>>,
-    mut visitor: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
+    order: Option<&mut Compare<'_>>,
+    visitor: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
     on_error: impl FnMut(&Path, usize, IoError) -> IoResult<ControlFlow<()>>,
+) -> IoResult<TraversalCompletion> {
+    visit_results(
+        fs,
+        root,
+        presentation,
+        order,
+        super::traversal::callbacks(visitor, on_error),
+    )
+}
+
+pub(super) fn visit_results<F: Vfsi + ?Sized>(
+    fs: &F,
+    root: &Path,
+    presentation: super::WalkOptions,
+    mut order: Option<&mut Compare<'_>>,
+    mut visitor: impl FnMut(Result<&WalkEvent, super::WalkIssue<'_>>) -> IoResult<WalkControl>,
 ) -> IoResult<TraversalCompletion> {
     let options = presentation.listing_options();
     let lifecycle = presentation.enter_leave();
@@ -382,7 +398,11 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
             }
             Ok(entries)
         },
-        |event| {
+        |item| {
+            let event = match item {
+                Ok(event) => event,
+                Err(issue) => return visitor(Err(issue)),
+            };
             let dir = event.kind != WalkEventKind::Entry;
             let leave = event.kind == WalkEventKind::Leave;
             let visible =
@@ -390,12 +410,12 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
             let decision = if !visible {
                 WalkControl::Continue
             } else if !dir || (lifecycle && (options.recursive() || event.depth == 0)) {
-                visitor(event)?
+                visitor(Ok(event))?
             } else if leave == presentation.contents_first() {
-                visitor(&WalkEvent {
+                visitor(Ok(&WalkEvent {
                     kind: WalkEventKind::Entry,
                     ..event.clone()
-                })?
+                }))?
             } else {
                 WalkControl::Continue
             };
@@ -430,6 +450,5 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
             }
             Ok(decision)
         },
-        on_error,
     )
 }

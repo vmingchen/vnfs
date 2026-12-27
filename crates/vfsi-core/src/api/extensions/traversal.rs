@@ -2,6 +2,7 @@ use super::{
     DeliveryHistory, DirectoryListing, IoResult, Path, Scratch, VResult, Vfsi, VfsiExt,
     listings::checked_pages,
 };
+use crate::api::WalkFailure;
 
 pub(super) fn walk_ordered(
     fs: &(impl Vfsi + ?Sized),
@@ -10,36 +11,56 @@ pub(super) fn walk_ordered(
     mut order: impl FnMut(&crate::api::DirEntry, &crate::api::DirEntry) -> std::cmp::Ordering,
     mut descend: impl FnMut(&crate::api::DirEntry) -> bool,
     mut visitor: impl FnMut(DirectoryListing, usize) -> IoResult<crate::api::WalkControl>,
-) -> IoResult<crate::api::TraversalCompletion> {
+) -> Result<crate::api::TraversalCompletion, WalkFailure> {
     let options = options.walk_options(fs.limits());
     let root = root.as_ref();
     let mut budget = crate::internal::TraversalBudget::new(
         options.max_entries_or(crate::api::DEFAULT_DIRECTORY_MAX_ENTRIES),
         options.max_path_bytes_or(crate::api::DEFAULT_DIRECTORY_MAX_PATH_BYTES),
     );
-    budget.charge(root)?;
+    budget.charge(root).map_err(|error| WalkFailure {
+        error,
+        remaining: vec![root.to_owned()],
+    })?;
     let mut pending = vec![(root.to_path_buf(), 0usize, None)];
     while let Some((path, depth, cursor)) = pending.pop() {
+        let result = fs
+            .list_from_cursor(
+                &path,
+                cursor,
+                budget.remaining_options(
+                    options
+                        .with_recursive(false)
+                        // Native child seeds resolve relative to the observed
+                        // parent; path-only fallback must reject swapped symlinks.
+                        .with_allow_symlink_components(
+                            depth == 0 && options.allow_symlink_components(),
+                        )
+                        .without_following_final_symlink(),
+                ),
+            )
+            .and_then(|listing| {
+                for entry in &listing.entries {
+                    budget.charge(entry.path()).map_err(|error| {
+                        crate::internal::errors::with_context(error, "walk_ordered", entry.path())
+                    })?;
+                }
+                Ok(listing)
+            });
         let crate::api::CursorListing {
             mut entries,
             children: mut seeds,
-        } = fs.list_from_cursor(
-            &path,
-            cursor,
-            budget.remaining_options(
-                options
-                    .with_recursive(false)
-                    // Native child seeds resolve relative to the observed
-                    // parent; path-only fallback must reject swapped symlinks.
-                    .with_allow_symlink_components(depth == 0 && options.allow_symlink_components())
-                    .without_following_final_symlink(),
-            ),
-        )?;
-        for entry in &entries {
-            budget.charge(entry.path()).map_err(|error| {
-                crate::internal::errors::with_context(error, "walk_ordered", entry.path())
-            })?;
-        }
+        } = match result {
+            Ok(listing) => listing,
+            Err(error) => {
+                return Err(WalkFailure {
+                    error,
+                    remaining: std::iter::once(path)
+                        .chain(pending.into_iter().rev().map(|(path, _, _)| path))
+                        .collect(),
+                });
+            }
+        };
         entries.sort_by(&mut order);
         let listing = DirectoryListing { path, entries };
         // Stage directly on the DFS stack. Run descend in listing order
@@ -58,7 +79,10 @@ pub(super) fn walk_ordered(
                 pending.push((path, depth + 1, cursor));
             }
         }
-        match visitor(listing, depth)? {
+        match visitor(listing, depth).map_err(|error| WalkFailure {
+            error,
+            remaining: Vec::new(),
+        })? {
             crate::api::WalkControl::Stop => {
                 return Ok(crate::api::TraversalCompletion::Stopped);
             }
@@ -77,11 +101,16 @@ pub(super) fn walk_ordered(
         }
         if depth >= options.max_depth_or(Default::default()).get() {
             if !options.truncate_at_max_depth() {
-                return Err(crate::internal::errors::with_context(
+                let error = crate::internal::errors::with_context(
                     crate::internal::errors::file_too_large(),
                     "walk_ordered",
                     &pending[start].0,
-                ));
+                );
+                pending[start..].reverse();
+                return Err(WalkFailure {
+                    error,
+                    remaining: pending.into_iter().rev().map(|(path, _, _)| path).collect(),
+                });
             }
             pending.truncate(start);
         } else {

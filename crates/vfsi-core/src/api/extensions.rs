@@ -221,9 +221,11 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`vtree_with`](Self::vtree_with) | Collect several trees with selected metadata and shared traversal limits. |
 /// | [`walk`](Self::walk) | Visit entries or traversal events under one root, optionally recursively. |
 /// | [`walk_by`](Self::walk_by) | Walk depth first with a custom sibling order. |
+/// | [`walk_results`](Self::walk_results) | Handle entries and recoverable errors in one callback. |
 /// | [`walk_with_errors`](Self::walk_with_errors) | Decide which directory listing errors to skip during a walk. |
 /// | [`walk_entries`](Self::walk_entries) | Visit one entry at a time across multiple roots. |
 /// | [`walk_pages`](Self::walk_pages) | Visit one page of entries at a time across multiple roots. |
+/// | [`walk_ordered_recoverable`](Self::walk_ordered_recoverable) | Recover the unvisited directories after interruption. |
 /// | [`walk_ordered`](Self::walk_ordered) | Walk one tree depth-first with custom sorting and descent rules. |
 ///
 /// ## Open and close files
@@ -1201,6 +1203,23 @@ pub trait VfsiExt: Vfsi {
         )
     }
 
+    /// Handle entries and recoverable errors in a single callback.
+    ///
+    /// Like [`Self::walk_with_errors`], with one visitor for both outcomes.
+    /// On an error, return `Stop` to end the walk, propagate the error to fail,
+    /// or return `Continue` to skip the failed listing or lookup. Pruning
+    /// decisions on errors are treated as `Continue`.
+    fn walk_results(
+        &self,
+        root: impl AsRef<Path>,
+        options: impl Into<crate::api::WalkOptions>,
+        visitor: impl FnMut(
+            Result<&crate::api::WalkEvent, crate::api::WalkIssue<'_>>,
+        ) -> IoResult<crate::api::WalkControl>,
+    ) -> IoResult<crate::api::TraversalCompletion> {
+        super::listdir::visit_results(self, root.as_ref(), options.into(), None, visitor)
+    }
+
     /// Decide which directory listing errors to skip during a walk.
     ///
     /// The error callback receives the path, root-relative depth, and error for
@@ -1321,6 +1340,25 @@ pub trait VfsiExt: Vfsi {
     ) -> IoResult<crate::api::TraversalCompletion> {
         let options = options.into();
         traversal::walk_ordered(self, root, options, order, descend, visitor)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Recover undelivered subtree roots after an ordered walk fails.
+    ///
+    /// Like [`Self::walk_ordered`], but on a listing or budget failure,
+    /// [`WalkFailure::remaining`](crate::api::WalkFailure::remaining) contains the
+    /// failed directory and unvisited siblings in depth-first order. A visitor
+    /// failure leaves no safe retry list. Retrying by path resolves names anew
+    /// and does not preserve the walk's directory handles or budget.
+    fn walk_ordered_recoverable(
+        &self,
+        root: impl AsRef<Path>,
+        options: impl Into<crate::api::ListDirOptions>,
+        order: impl FnMut(&crate::api::DirEntry, &crate::api::DirEntry) -> std::cmp::Ordering,
+        descend: impl FnMut(&crate::api::DirEntry) -> bool,
+        visitor: impl FnMut(DirectoryListing, usize) -> IoResult<crate::api::WalkControl>,
+    ) -> Result<crate::api::TraversalCompletion, crate::api::WalkFailure> {
+        traversal::walk_ordered(self, root, options.into(), order, descend, visitor)
     }
 
     // Capture and reopen filesystem objects -------------------------------------

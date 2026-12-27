@@ -425,6 +425,27 @@ fn peak_releases_consumed_entries_and_totals_remain_independent() {
     .unwrap();
     assert_eq!(seen, [Path::new("/"), Path::new("/a")]);
     assert_eq!(failed, [(Path::new("/a").to_owned(), 1)]);
+    let mut ordered = Vec::new();
+    fs.walk_results("/", options, |item| {
+        match item {
+            Ok(event) => ordered.push((event.entry.path().to_owned(), false)),
+            Err(issue) => {
+                assert!(issue.listing_too_large);
+                assert_eq!(issue.depth, 1);
+                ordered.push((issue.path.to_owned(), true));
+            }
+        }
+        Ok(WalkControl::Continue)
+    })
+    .unwrap();
+    assert_eq!(
+        ordered,
+        [
+            (Path::new("/").to_owned(), false),
+            (Path::new("/a").to_owned(), false),
+            (Path::new("/a").to_owned(), true)
+        ]
+    );
 }
 
 #[test]

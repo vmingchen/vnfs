@@ -49,6 +49,41 @@ impl WalkEvent {
     }
 }
 
+/// A recoverable problem while walking a tree.
+#[derive(Debug)]
+pub struct WalkIssue<'a> {
+    /// Directory or link that could not be read.
+    pub path: &'a Path,
+    /// Depth relative to the walk root.
+    pub depth: usize,
+    /// The underlying lookup or listing error.
+    pub error: std::io::Error,
+    /// The listing was too large under a peak budget with unlimited totals.
+    /// No children from this directory have been delivered.
+    pub listing_too_large: bool,
+}
+
+/// An interrupted ordered walk. Retry only unvisited paths and only when
+/// the application can safely resolve them again. No cursors are retained.
+#[derive(Debug)]
+pub struct WalkFailure {
+    /// The listing, budget or visitor failure.
+    pub error: std::io::Error,
+    /// Roots of undelivered subtrees in visit order. Empty on visitor error.
+    pub remaining: Vec<std::path::PathBuf>,
+}
+
+impl std::fmt::Display for WalkFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+impl std::error::Error for WalkFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Adapter hook; application callers should use their client's method.
 /// Each directory is bounded before sorting; only the active frontier is kept.
 /// Limits charge fetched entries (including the root), even if later pruned.
@@ -89,9 +124,24 @@ pub(super) fn walk_events_with_errors(
         },
         |_| Ok(()),
         |event, opts| read_dir(event.entry.path(), opts),
-        callback,
-        on_error,
+        callbacks(callback, on_error),
     )
+}
+
+pub(super) fn callbacks(
+    mut callback: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
+    mut on_error: impl FnMut(&Path, usize, std::io::Error) -> IoResult<std::ops::ControlFlow<()>>,
+) -> impl FnMut(Result<&WalkEvent, WalkIssue<'_>>) -> IoResult<WalkControl> {
+    move |item| match item {
+        Ok(event) => callback(event),
+        Err(issue) => Ok(
+            if on_error(issue.path, issue.depth, issue.error)?.is_break() {
+                WalkControl::Stop
+            } else {
+                WalkControl::Continue
+            },
+        ),
+    }
 }
 
 fn recoverable(error: &std::io::Error) -> bool {
@@ -117,8 +167,7 @@ pub(super) fn walk_configured(
     order: Order,
     mut prepare: impl FnMut(&mut WalkEvent) -> IoResult<()>,
     mut read_dir: impl FnMut(&WalkEvent, ListDirOptions) -> IoResult<Vec<DirEntry>>,
-    mut callback: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
-    mut on_error: impl FnMut(&Path, usize, std::io::Error) -> IoResult<std::ops::ControlFlow<()>>,
+    mut callback: impl FnMut(Result<&WalkEvent, WalkIssue<'_>>) -> IoResult<WalkControl>,
 ) -> IoResult<TraversalCompletion> {
     let mut budget = TraversalBudget::new(
         options.max_entries_or(crate::api::DEFAULT_DIRECTORY_MAX_ENTRIES),
@@ -151,12 +200,18 @@ pub(super) fn walk_configured(
             if event.depth == 0 || !recoverable(&error) {
                 return Err(error);
             }
-            if on_error(event.entry.path(), event.depth, error)?.is_break() {
+            if callback(Err(WalkIssue {
+                path: event.entry.path(),
+                depth: event.depth,
+                error,
+                listing_too_large: false,
+            }))? == WalkControl::Stop
+            {
                 return Ok(TraversalCompletion::Stopped);
             }
             continue;
         }
-        let decision = callback(&event)?;
+        let decision = callback(Ok(&event))?;
         if decision == WalkControl::SkipSiblings {
             while pending.last().is_some_and(|next| next.depth == event.depth) {
                 pending_bytes -= pending.pop().unwrap().entry.path().as_os_str().len();
@@ -226,17 +281,21 @@ pub(super) fn walk_configured(
                                 && crate::transport_kind(&error).is_none()
                                 && error.kind() == std::io::ErrorKind::FileTooLarge) =>
                     {
-                        match on_error(event.entry.path(), event.depth, error)? {
-                            std::ops::ControlFlow::Continue(()) => {
-                                if leave {
-                                    pending.push(event);
-                                }
-                                continue;
-                            }
-                            std::ops::ControlFlow::Break(()) => {
-                                return Ok(TraversalCompletion::Stopped);
-                            }
+                        let listing_too_large =
+                            peak_recovery && error.kind() == std::io::ErrorKind::FileTooLarge;
+                        if callback(Err(WalkIssue {
+                            path: event.entry.path(),
+                            depth: event.depth,
+                            error,
+                            listing_too_large,
+                        }))? == WalkControl::Stop
+                        {
+                            return Ok(TraversalCompletion::Stopped);
                         }
+                        if leave {
+                            pending.push(event);
+                        }
+                        continue;
                     }
                     Err(error) => return Err(error),
                 };
@@ -265,12 +324,12 @@ pub(super) fn walk_configured(
                 // Consume them in order without moving the page onto the DFS stack.
                 if leaves {
                     for entry in entries {
-                        match callback(&WalkEvent {
+                        match callback(Ok(&WalkEvent {
                             kind: WalkEventKind::Entry,
                             entry,
                             depth: child_depth,
                             path_is_symlink: false,
-                        })? {
+                        }))? {
                             WalkControl::Stop => return Ok(TraversalCompletion::Stopped),
                             WalkControl::SkipSiblings => break,
                             _ => {}

@@ -115,7 +115,7 @@ mod listdir;
 mod traversal;
 #[doc(hidden)]
 pub use traversal::walk_events;
-pub use traversal::{WalkControl, WalkEvent, WalkEventKind};
+pub use traversal::{WalkControl, WalkEvent, WalkEventKind, WalkFailure, WalkIssue};
 
 // Keep invalid examples in the doctest suite, outside the public API pages.
 #[doc(hidden)]
