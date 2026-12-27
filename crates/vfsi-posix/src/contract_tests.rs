@@ -5823,3 +5823,30 @@ fn rooted_invalid_component_cannot_disappear_before_mutation() {
         assert_eq!(std::fs::read(&victim).unwrap(), b"original");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scoped_lookups_only_retry_transient_resolution_failures() {
+    for (code, expected) in [(libc::EAGAIN, 4), (libc::EACCES, 1)] {
+        let mut calls = 0;
+        let error = super::retry_lookup(|| {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(code))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(code));
+        assert_eq!(calls, expected);
+    }
+    let mut first = true;
+    assert_eq!(
+        super::retry_lookup(|| {
+            if std::mem::take(&mut first) {
+                Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+            } else {
+                Ok(5)
+            }
+        })
+        .unwrap(),
+        5
+    );
+}

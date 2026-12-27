@@ -222,6 +222,49 @@ impl std::ops::Deref for AnchoredPath {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+// A concurrent rename can make the kernel unable to confirm that a ".."
+// lookup stayed under RESOLVE_IN_ROOT. Retry the identical lookup without
+// dropping any resolution flags, bounding work under sustained churn.
+#[cfg(target_os = "linux")]
+fn retry_lookup(mut lookup: impl FnMut() -> IoResult<i32>) -> IoResult<i32> {
+    for _ in 0..3 {
+        match lookup() {
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => continue,
+            result => return result,
+        }
+    }
+    lookup()
+}
+
+#[cfg(target_os = "linux")]
+fn open_path_fd(dir: i32, path: &std::ffi::CStr, how: &OpenHow) -> IoResult<i32> {
+    retry_lookup(|| {
+        // SAFETY: both borrowed arguments remain valid for the synchronous syscall.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir,
+                path.as_ptr(),
+                how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            ) as i32
+        };
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(fd)
+        }
+    })
+}
+
 /// Open a Linux O_PATH handle within an already opened root directory.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
@@ -231,13 +274,6 @@ pub fn open_rooted_path(root: &File, path: &Path, directory: bool) -> IoResult<F
 
 #[cfg(target_os = "linux")]
 fn open_rooted_path_with_flags(root: &File, path: &Path, flags: i32) -> IoResult<File> {
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-
     const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
     const RESOLVE_IN_ROOT: u64 = 0x10;
 
@@ -254,25 +290,13 @@ fn open_rooted_path_with_flags(root: &File, path: &Path, flags: i32) -> IoResult
         mode: 0,
         resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
     };
-    // SAFETY: root owns the borrowed descriptor, and the C string and OpenHow
-    // remain live for the synchronous openat2 call.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.as_raw_fd(),
-            path.as_ptr(),
-            &how as *const OpenHow,
-            std::mem::size_of::<OpenHow>(),
-        ) as i32
-    };
-    if fd < 0 {
-        let error = std::io::Error::last_os_error();
-        return Err(if error.raw_os_error() == Some(libc::EXDEV) {
+    let fd = open_path_fd(root.as_raw_fd(), &path, &how).map_err(|error| {
+        if error.raw_os_error() == Some(libc::EXDEV) {
             std::io::Error::from_raw_os_error(libc::EACCES)
         } else {
             error
-        });
-    }
+        }
+    })?;
     // SAFETY: openat2 returned a new descriptor and ownership is transferred once.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
@@ -441,12 +465,6 @@ impl PosixBackend {
     fn strict_directory_path(&self, dir: &Path) -> IoResult<AnchoredPath> {
         #[cfg(target_os = "linux")]
         {
-            #[repr(C)]
-            struct OpenHow {
-                flags: u64,
-                mode: u64,
-                resolve: u64,
-            }
             let resolved = self.resolve(dir);
             let relative = resolved
                 .strip_prefix(&self.root)
@@ -467,28 +485,19 @@ impl PosixBackend {
                     0x04
                 }, // NO_SYMLINKS, optionally IN_ROOT
             };
-            // SAFETY: the CString and repr(C) OpenHow remain live for synchronous
-            // openat2; root_dir owns the borrowed descriptor.
-            let fd = unsafe {
-                libc::syscall(
-                    libc::SYS_openat2,
-                    self.root_dir
-                        .as_ref()
-                        .map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd()),
-                    path.as_ptr(),
-                    &how as *const OpenHow,
-                    std::mem::size_of::<OpenHow>(),
-                ) as i32
-            };
-            if fd < 0 {
-                let error = std::io::Error::last_os_error();
-                return Err(match error.raw_os_error() {
-                    Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => {
-                        std::io::Error::from(std::io::ErrorKind::Unsupported)
-                    }
-                    _ => error,
-                });
-            }
+            let fd = open_path_fd(
+                self.root_dir
+                    .as_ref()
+                    .map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd()),
+                &path,
+                &how,
+            )
+            .map_err(|error| match error.raw_os_error() {
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => {
+                    std::io::Error::from(std::io::ErrorKind::Unsupported)
+                }
+                _ => error,
+            })?;
             Ok(AnchoredPath {
                 path: PathBuf::from(format!("/proc/self/fd/{fd}/.")),
                 // SAFETY: the preceding open succeeded and returned a new descriptor,
@@ -964,12 +973,6 @@ impl PosixBackend {
         }
         #[cfg(target_os = "linux")]
         let fd = {
-            #[repr(C)]
-            struct OpenHow {
-                flags: u64,
-                mode: u64,
-                resolve: u64,
-            }
             let relative = p
                 .strip_prefix(&self.root)
                 .map_err(|_| std::io::Error::from_raw_os_error((ERR_ACCES) as i32))?;
@@ -989,32 +992,21 @@ impl PosixBackend {
                 mode: 0,
                 resolve: 0x10 | 0x02, // RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS
             };
-            // SAFETY: the CString, live root descriptor and initialized syscall
-            // arguments remain valid until this synchronous directory open returns.
-            let fd = unsafe {
-                libc::syscall(
-                    libc::SYS_openat2,
-                    self.root_dir.as_ref().unwrap().as_raw_fd(),
-                    c_path.as_ptr(),
-                    &how as *const OpenHow,
-                    std::mem::size_of::<OpenHow>(),
-                ) as i32
-            };
-            if fd < 0 {
-                let error = std::io::Error::last_os_error();
-                let error = if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
-                    && !follow_final
-                    && self.no_follow_path(p).ok().is_some_and(|path| {
-                        std::fs::symlink_metadata(path)
-                            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                    }) {
-                    std::io::Error::from_raw_os_error(libc::EACCES)
-                } else {
-                    error
-                };
-                return Err(error);
-            }
-            fd
+            open_path_fd(self.root_dir.as_ref().unwrap().as_raw_fd(), &c_path, &how).map_err(
+                |error| {
+                    if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+                        && !follow_final
+                        && self.no_follow_path(p).ok().is_some_and(|path| {
+                            std::fs::symlink_metadata(path)
+                                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                        })
+                    {
+                        std::io::Error::from_raw_os_error(libc::EACCES)
+                    } else {
+                        error
+                    }
+                },
+            )?
         };
         #[cfg(not(target_os = "linux"))]
         let fd = {
