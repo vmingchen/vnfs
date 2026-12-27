@@ -34,7 +34,7 @@ doc = false
 bench = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
-vfsi-seaweedfs = { path = "../crates/vfsi-seaweedfs", features = ["fuzzing"] }
+vfsi-seaweedfs = { path = "../crates/vfsi-seaweedfs", version = "0.1.1", features = ["fuzzing"] }
 
 [[bin]]
 name = "seaweed_metadata"

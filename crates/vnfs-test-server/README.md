@@ -192,6 +192,10 @@ vnfs-test-server --copy-peer 127.0.0.1:12050 /tmp/source 127.0.0.1:12049
 vnfs-test-server --rw --copy-peer 127.0.0.1:12049 /tmp/target 127.0.0.1:12050
 ```
 
+For paired test processes, `--listen-stdin` accepts a prebound TCP socket on
+standard input. Its address must match the supplied loopback address. This
+keeps both ports reserved while the peers start.
+
 The repeatable `--copy-peer` option allows exact loopback TCP endpoints.
 Without it, COPY_NOTIFY and inter-server COPY are disabled. The source
 issues a file-specific grant. Reads must begin within 60 seconds and check

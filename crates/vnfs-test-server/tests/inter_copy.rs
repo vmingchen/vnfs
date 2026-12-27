@@ -3,6 +3,7 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     net::{SocketAddr, TcpListener},
+    os::fd::OwnedFd,
     path::PathBuf,
     process::{Child, Command, Stdio},
 };
@@ -34,8 +35,9 @@ impl Server {
         if let Some(peer) = peer {
             cmd.arg("--copy-peer").arg(peer.to_string());
         }
-        drop(listener);
         let child = cmd
+            .arg("--listen-stdin")
+            .stdin(Stdio::from(OwnedFd::from(listener)))
             .arg(&root)
             .arg(addr.to_string())
             .stdout(Stdio::piped())

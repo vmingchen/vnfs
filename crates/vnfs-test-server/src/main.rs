@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Result as IoResult;
 use std::net::SocketAddr;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{AsFd, IntoRawFd};
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -1614,6 +1614,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut blocking_locks = true;
     let mut copy_offload = true;
     let mut copy_peers = Vec::new();
+    let mut listen_stdin = false;
     let mut max_copy_workers = offload::DEFAULT_COPY_WORKERS;
     let mut short_copy_limit = None;
     let mut max_read_size = session::MAX_IO;
@@ -1647,7 +1648,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let root = loop {
         let arg = args
             .next()
-            .ok_or("usage: vnfs-test-server [--rw] [--rename2] [--metadata-only] [--delegations|--read-delegations] [--pnfs] [--posix-acl] [--referrals] [--cross-mounts] [--no-blocking-locks] [--no-copy-offload] [--copy-peer ADDRESS] [--max-copy-workers N] [--short-copy BYTES] [--max-read BYTES] [--max-write BYTES] [--force-sync-writes] [--max-read-offset BYTES] [--max-write-offset BYTES] [--filesystem-id MAJOR.MINOR] [--max-open-states-per-client N] [--max-client-ids N] [--enforce-utf8-validation] [--no-link-support] [--no-symlink-support] [--no-set-client-time] [--umask OCTAL] [--readdir-verifier boot|change|none] [--readdir-reply-bytes N] [--readdir-max-entries N] [--attribute-cache-seconds N] [--slots N] [--minor-versions 0,1,2] [--lease-seconds N] [--grace-seconds N] [--state-dir DIRECTORY] [--rpcbind] [--sec-type sys|none|sys,none] [--gss SERVICE] [--gss-protection krb5|krb5i|krb5p] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
+            .ok_or("usage: vnfs-test-server [--rw] [--rename2] [--metadata-only] [--delegations|--read-delegations] [--pnfs] [--posix-acl] [--referrals] [--cross-mounts] [--no-blocking-locks] [--no-copy-offload] [--listen-stdin] [--copy-peer ADDRESS] [--max-copy-workers N] [--short-copy BYTES] [--max-read BYTES] [--max-write BYTES] [--force-sync-writes] [--max-read-offset BYTES] [--max-write-offset BYTES] [--filesystem-id MAJOR.MINOR] [--max-open-states-per-client N] [--max-client-ids N] [--enforce-utf8-validation] [--no-link-support] [--no-symlink-support] [--no-set-client-time] [--umask OCTAL] [--readdir-verifier boot|change|none] [--readdir-reply-bytes N] [--readdir-max-entries N] [--attribute-cache-seconds N] [--slots N] [--minor-versions 0,1,2] [--lease-seconds N] [--grace-seconds N] [--state-dir DIRECTORY] [--rpcbind] [--sec-type sys|none|sys,none] [--gss SERVICE] [--gss-protection krb5|krb5i|krb5p] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
         if arg == "--rw" {
             writable = true;
         } else if arg == "--metadata-only" {
@@ -1666,6 +1667,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cross_mounts = true;
         } else if arg == "--no-blocking-locks" {
             blocking_locks = false;
+        } else if arg == "--listen-stdin" {
+            listen_stdin = true;
         } else if arg == "--copy-peer" {
             copy_peers.push(
                 args.next()
@@ -1967,13 +1970,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     FAULTS
         .set(Mutex::new(faults))
         .map_err(|_| "faults already initialized")?;
-    let listener = socket2::Socket::new(
-        socket2::Domain::for_address(address),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
-    listener.set_reuse_address(true)?;
-    listener.bind(&address.into())?;
+    let listener = if listen_stdin {
+        // Paired test servers must know each other's ports before either starts.
+        let socket = socket2::Socket::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+        if socket.local_addr()?.as_socket() != Some(address)
+            || socket.r#type()? != socket2::Type::STREAM
+        {
+            return Err("expected a stream socket bound to the requested loopback address".into());
+        }
+        socket
+    } else {
+        let listener = socket2::Socket::new(
+            socket2::Domain::for_address(address),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        listener.set_reuse_address(true)?;
+        listener.bind(&address.into())?;
+        listener
+    };
     listener.listen(128)?;
     let bound_addr = listener.local_addr()?;
     let bound = bound_addr
