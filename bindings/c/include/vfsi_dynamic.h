@@ -52,6 +52,9 @@ typedef struct vfsi_dynamic_api {
   struct vfsi_result (*fget_object_id)(struct vfsi_fs *, int, struct vfsi_object_id *);
   struct vfsi_result (*get_object_idv)(struct vfsi_fs *, const struct vfsi_object_id_op *,
                                        size_t, struct vfsi_result *);
+  struct vfsi_result (*read_paths_each)(struct vfsi_fs *, const char *const *, size_t,
+                                        size_t, size_t, vfsi_indexed_read_paths_cb,
+                                        void *, struct vfsi_result *);
 } vfsi_dynamic_api;
 
 /* Validate a successful listing before exposing buffered callbacks. Check
@@ -145,6 +148,7 @@ static inline int vfsi_dynamic_load(vfsi_dynamic_api *api, void *handle) {
   VFSI_DYNAMIC_SYMBOL(pwritev_ex, 0);
   VFSI_DYNAMIC_SYMBOL(read_paths, 0);
   VFSI_DYNAMIC_SYMBOL(read_paths_with_limit, 0);
+  VFSI_DYNAMIC_SYMBOL(read_paths_each, 0);
   VFSI_DYNAMIC_SYMBOL(get_object_id, 0);
   VFSI_DYNAMIC_SYMBOL(fget_object_id, 0);
   VFSI_DYNAMIC_SYMBOL(get_object_idv, 0);

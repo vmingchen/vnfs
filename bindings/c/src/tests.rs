@@ -4705,3 +4705,66 @@ fn copy_unit_projection_preserves_errno_and_certainty_after_progress() {
         assert_eq!(items[0].err_no, libc::ENOSPC as u32);
     }
 }
+
+#[test]
+fn read_paths_each_keeps_indices_after_missing_and_large_inputs() {
+    unsafe extern "C" fn receive(i: usize, bytes: *const u8, len: usize, state: *mut c_void) {
+        // SAFETY: state is the live vector below, bytes are borrowed for this call.
+        unsafe {
+            (&mut *state.cast::<Vec<(usize, Vec<u8>)>>())
+                .push((i, std::slice::from_raw_parts(bytes, len).to_vec()));
+        }
+    }
+    let (dir, root) = temp_root();
+    std::fs::write(dir.path().join("a"), b"ok").unwrap();
+    std::fs::write(dir.path().join("b"), b"long").unwrap();
+    std::fs::write(dir.path().join("empty"), b"").unwrap();
+    let names = ["a", "missing", "b", "a", "empty"]
+        .map(|name| CString::new(dir.path().join(name).as_os_str().as_bytes()).unwrap());
+    let paths = names.each_ref().map(|s| s.as_ptr());
+    let mut results = [vfsi_result::panic(); 5];
+    let mut fs = std::ptr::null_mut();
+    let mut seen: Vec<(usize, Vec<u8>)> = Vec::new();
+    // SAFETY: names and output slots remain live until all callbacks return.
+    unsafe {
+        assert_eq!(
+            vfsi_dummy_open_mount(root.as_ptr(), root.as_ptr(), &mut fs),
+            0
+        );
+        let status = vfsi_read_paths_each(
+            fs,
+            paths.as_ptr(),
+            paths.len(),
+            16,
+            2,
+            Some(receive),
+            std::ptr::from_mut(&mut seen).cast(),
+            results.as_mut_ptr(),
+        );
+        assert_eq!(results[1].err_no, libc::ENOENT as u32);
+        assert_eq!(results[2].err_no, libc::EFBIG as u32);
+        let mut limited = [vfsi_result::panic()];
+        let batch = vfsi_read_paths_each(
+            fs,
+            paths.as_ptr(),
+            1,
+            1,
+            usize::MAX,
+            Some(receive),
+            std::ptr::from_mut(&mut seen).cast(),
+            limited.as_mut_ptr(),
+        );
+        assert_eq!(batch.category, VFSI_ERROR_NONE);
+        assert_ne!(limited[0].category, VFSI_ERROR_NONE);
+        vfsi_free(fs);
+        assert_eq!(status.category, VFSI_ERROR_NONE);
+    }
+    assert_eq!(
+        seen,
+        [(0, b"ok".to_vec()), (3, b"ok".to_vec()), (4, Vec::new())]
+    );
+    for (i, result) in results.iter().enumerate() {
+        assert_eq!(result.index, i);
+        assert_eq!(result.category == VFSI_ERROR_NONE, !matches!(i, 1 | 2));
+    }
+}

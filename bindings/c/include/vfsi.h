@@ -165,6 +165,8 @@
 
 #define VFSI_IO_UNKNOWN 3
 
+#define VFSI_READ_PATHS_EACH_VERSION 1
+
 /**
  * Values of vfsi_listing_result.completion.
  */
@@ -432,6 +434,11 @@ typedef bool (*vfsi_read_stream_cb)(const char *path,
                                     void *userdata);
 
 typedef bool (*vfsi_read_paths_cb)(const char *path, const uint8_t *data, size_t len, void *userdata);
+
+typedef void (*vfsi_indexed_read_paths_cb)(size_t index,
+                                           const uint8_t *data,
+                                           size_t len,
+                                           void *userdata);
 
 /**
  * Independent I/O status from the optional extended vector symbols.
@@ -1036,6 +1043,26 @@ int vfsi_read_paths_with_limit(struct vfsi_fs *fs,
                                size_t max_bytes,
                                vfsi_read_paths_cb cb,
                                void *userdata);
+
+/**
+ * Read whole files with one status per input and a callback for each success.
+ * Indices preserve duplicates. Data is borrowed only during the callback.
+ * A successful batch status means inspect all item results, including failures.
+ * The total bounds the backend read. The per-file ceiling additionally rejects
+ * oversized results before delivery. Neither limit permits successful truncation.
+ *
+ * # Safety
+ * Follow the module pointer contract. Provide count input paths and disjoint
+ * writable item results. For count zero, paths, results and callback may be null.
+ */
+struct vfsi_result vfsi_read_paths_each(struct vfsi_fs *fs,
+                                        const char *const *paths,
+                                        size_t count,
+                                        size_t max_total_bytes,
+                                        size_t max_bytes_per_file,
+                                        vfsi_indexed_read_paths_cb cb,
+                                        void *userdata,
+                                        struct vfsi_result *item_results);
 
 /**
  * Independent positioned reads. A successful return means the batch was accepted:

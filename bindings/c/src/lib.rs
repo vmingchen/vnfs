@@ -143,7 +143,7 @@ pub use cache::vfsi_nfs_enable_read_cache;
 mod io;
 mod io_outcomes;
 pub use io::{
-    vfsi_pread, vfsi_preadv, vfsi_pwrite, vfsi_pwritev, vfsi_read_paths,
+    vfsi_pread, vfsi_preadv, vfsi_pwrite, vfsi_pwritev, vfsi_read_paths, vfsi_read_paths_each,
     vfsi_read_paths_with_limit, vfsi_read_streamv,
 };
 pub use io_outcomes::{vfsi_preadv_ex, vfsi_pwritev_ex};
@@ -634,6 +634,10 @@ pub type vfsi_listdirv_cb = Option<
         userdata: *mut c_void,
     ) -> bool,
 >;
+
+pub const VFSI_READ_PATHS_EACH_VERSION: u32 = 1;
+pub type vfsi_indexed_read_paths_cb =
+    Option<unsafe extern "C" fn(index: usize, data: *const u8, len: usize, userdata: *mut c_void)>;
 
 pub type vfsi_read_paths_cb = Option<
     unsafe extern "C" fn(

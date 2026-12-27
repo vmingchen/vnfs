@@ -12,6 +12,11 @@ with:
 cargo build -p vfsi-c
 ```
 
+Use `vfsi_read_paths_each` to read independently under shared and per-file limits.
+The callback receives the original index and borrowed bytes for each success.
+Check the batch status first, then each input status. A missing path leaves
+successful siblings available, including repeated paths.
+
 Run `ci/ports/check-c-headers.sh` for native C99, C11, and C++ header checks,
 optional-symbol loader checks, and POSIX field projection on Linux or macOS.
 This check uses the checked-in headers and does not build a backend library.

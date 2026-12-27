@@ -466,6 +466,18 @@ pub unsafe extern "C" fn vfsi_pwritev(
     })
 }
 
+fn check_read_budget<'a>(
+    files: impl Iterator<Item = &'a Vec<u8>>,
+    mut remaining: usize,
+) -> IoResult<()> {
+    for data in files {
+        remaining = remaining
+            .checked_sub(data.len())
+            .ok_or_else(|| invalid_backend_reply("whole-file backend exceeded byte budget"))?;
+    }
+    Ok(())
+}
+
 fn callback_file_operand(fs: &vfsi_fs, path: &CStr) -> IoResult<FileOperand> {
     let path = Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
     file_vpath_for(fs, path).map(FileOperand::from_path_buf)
@@ -793,12 +805,7 @@ pub unsafe extern "C" fn vfsi_read_paths_with_limit(
                         .map_err(vfsi_core::IndexedError::into_cause)
                 })?;
             // Check the whole reply before a callback can observe a partial batch.
-            let mut remaining = max_bytes;
-            for data in &datas {
-                remaining = remaining.checked_sub(data.len()).ok_or_else(|| {
-                    invalid_backend_reply("whole-file backend exceeded byte budget")
-                })?;
-            }
+            check_read_budget(datas.iter(), max_bytes)?;
             for (path, data) in cpaths.iter().zip(datas.iter()) {
                 // SAFETY: the supplied callback runs on the calling thread
                 // while the path snapshot and result data are alive.
@@ -809,5 +816,92 @@ pub unsafe extern "C" fn vfsi_read_paths_with_limit(
             Ok::<_, std::io::Error>(())
         })();
         res.map_or_else(|error| vf_code(&error), |()| 0)
+    })
+}
+
+/// Read whole files with one status per input and a callback for each success.
+/// Indices preserve duplicates. Data is borrowed only during the callback.
+/// A successful batch status means inspect all item results, including failures.
+/// The total bounds the backend read. The per-file ceiling additionally rejects
+/// oversized results before delivery. Neither limit permits successful truncation.
+///
+/// # Safety
+/// Follow the module pointer contract. Provide count input paths and disjoint
+/// writable item results. For count zero, paths, results and callback may be null.
+#[no_mangle]
+pub unsafe extern "C" fn vfsi_read_paths_each(
+    fs: *mut vfsi_fs,
+    paths: *const *const c_char,
+    count: usize,
+    max_total_bytes: usize,
+    max_bytes_per_file: usize,
+    cb: vfsi_indexed_read_paths_cb,
+    userdata: *mut c_void,
+    item_results: *mut vfsi_result,
+) -> vfsi_result {
+    ffi_guard!(vfsi_result::panic(), {
+        // SAFETY: the caller keeps this handle alive for the entire call.
+        let Some(fs) = (unsafe { fs.as_ref() }) else {
+            return vfsi_result::invalid(0, "null filesystem");
+        };
+        if count == 0 {
+            return vfsi_result::success(0);
+        }
+        // SAFETY: the results are exclusively writable for count elements.
+        let results = match unsafe { result_array(item_results, count) } {
+            Ok(results) => results,
+            Err(error) => return error,
+        };
+        let (Some(cb), false) = (cb, paths.is_null()) else {
+            fail_batch!(
+                results,
+                vfsi_result::invalid(0, "null callback or paths"),
+                false
+            )
+        };
+        let mut files = Vec::with_capacity(count);
+        for i in 0..count {
+            // SAFETY: the input array and non-null strings live through the call.
+            let path = unsafe { *paths.add(i) };
+            if path.is_null() {
+                fail_batch!(results, vfsi_result::invalid(i, "null path"), false)
+            }
+            // SAFETY: the non-null input is NUL-terminated by contract.
+            match callback_file_operand(fs, unsafe { CStr::from_ptr(path) }) {
+                Ok(file) => files.push(file),
+                Err(e) => fail_batch!(results, vfsi_result::from_cause(&e, Some(i)), false),
+            }
+        }
+        let reads = lock_or_io(&fs.fs).and_then(|mut backend| {
+            backend.vread_all_with_options_impl(
+                &files,
+                vfsi_sync::ReadAllOptions::new().with_max_total_bytes(max_total_bytes),
+            )
+        });
+        let reads = match reads {
+            Ok(reads) => vfsi_core::internal::vec_result_slots(Ok(reads), count),
+            Err(error) => fail_batch!(results, vfsi_result::from_error(error), false),
+        };
+        if let Err(error) = check_read_budget(reads.iter().flatten(), max_total_bytes) {
+            fail_batch!(results, vfsi_result::from_error(error), true)
+        }
+        let statuses = reads
+            .into_iter()
+            .enumerate()
+            .map(|(i, read)| {
+                let data = read?;
+                if data.len() > max_bytes_per_file {
+                    return Err(vfsi_core::OpError::failed(
+                        std::io::Error::from_raw_os_error(libc::EFBIG),
+                        None,
+                    ));
+                }
+                // SAFETY: the vector lives until this callback returns. No backend lock is held.
+                unsafe { cb(i, data.as_ptr(), data.len(), userdata) };
+                Ok(())
+            })
+            .collect();
+        unit_results("read_paths_each", results, Ok(statuses), |_| {});
+        vfsi_result::success(count)
     })
 }

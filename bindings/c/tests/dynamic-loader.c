@@ -110,6 +110,7 @@ int main(void)
     assert(api.nfs_from_mount == NULL && api.listdir == NULL && api.listdirs == NULL);
     assert(api.listdirs_from_cursors_with_ids == NULL && api.dir_cursor_free == NULL);
     assert(api.read_paths == NULL && api.read_paths_with_limit == NULL);
+    assert(api.read_paths_each == NULL);
     assert(api.get_object_id == NULL && api.fget_object_id == NULL && api.get_object_idv == NULL);
 
     assert(!vfsi_has_directory_cursors(&api));
