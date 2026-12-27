@@ -13,6 +13,7 @@ pub(super) fn attrs_from_metadata(metadata: &vfsi_sync::Attrs) -> vfsi_attrs {
     vfsi_attrs {
         struct_size: std::mem::size_of::<vfsi_attrs>() as u32,
         abi_version: VFSI_ABI_VERSION,
+        returned: (metadata.present_mask() & mask()).bits(),
         ftype: vfsi_sync::file_type_to_nfs(&metadata.file_type()),
         mode: metadata.mode().unwrap_or_default() & 0o7777,
         size: metadata.len().unwrap_or_default(),

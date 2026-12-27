@@ -256,6 +256,10 @@ typedef struct vfsi_attrs {
   uint32_t mode;
   uint64_t size;
   uint32_t nlink;
+  /**
+   * Valid VFSI_ATTR_* fields. Missing values are not zero-valued observations.
+   */
+  uint32_t returned;
   uint64_t fileid;
   uint32_t uid;
   uint32_t gid;
@@ -290,7 +294,14 @@ typedef struct vfsi_object_id_op {
 typedef struct vfsi_listing_options {
   size_t max_entries;
   size_t max_path_bytes;
+  /**
+   * Required fields. MODE is always required.
+   */
   uint32_t attributes;
+  /**
+   * Additional fields to request when available. Check vfsi_attrs.returned.
+   */
+  uint32_t optional_attributes;
 } vfsi_listing_options;
 
 typedef bool (*vfsi_indexed_listdir_cursor_cb)(size_t,

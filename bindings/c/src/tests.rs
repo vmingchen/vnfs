@@ -2257,6 +2257,7 @@ fn c_attribute_options_reject_unrepresentable_rdev() {
     let dirs = [CString::new("/dir").unwrap()];
     let fixture = ListingFixture::new(1, AttrMask::empty(), 0);
     let options = vfsi_listing_options {
+        optional_attributes: 0,
         max_entries: 10,
         max_path_bytes: 1024,
         attributes: VFSI_ATTR_RDEV,
@@ -2474,6 +2475,7 @@ fn c_walk_checks_requested_metadata_before_callbacks() {
 #[test]
 fn indexed_listings_reject_missing_returned_fields_before_any_callback() {
     let options = vfsi_listing_options {
+        optional_attributes: 0,
         max_entries: 10,
         max_path_bytes: 1024,
         attributes: VFSI_ATTR_SIZE
@@ -2521,6 +2523,7 @@ fn indexed_listings_bound_first_page_fetches_even_with_tiny_quotas() {
         let (status, indices, results) = fixture.run(
             &dirs,
             &vfsi_listing_options {
+                optional_attributes: 0,
                 max_entries,
                 max_path_bytes,
                 attributes: VFSI_ATTR_MODE,
@@ -2566,6 +2569,7 @@ fn indexed_listings_share_exact_budgets_across_cohorts_and_duplicate_operands() 
         let (actual, mut indices, results) = fixture.run(
             &dirs,
             &vfsi_listing_options {
+                optional_attributes: 0,
                 max_entries,
                 max_path_bytes,
                 attributes: VFSI_ATTR_MODE,
@@ -2594,6 +2598,7 @@ fn indexed_listings_share_exact_budgets_across_cohorts_and_duplicate_operands() 
     let (status, indices, results) = fixture.run(
         &dirs,
         &vfsi_listing_options {
+            optional_attributes: 0,
             max_entries: 0,
             max_path_bytes: 0,
             attributes: VFSI_ATTR_MODE,
@@ -2615,6 +2620,7 @@ fn indexed_listings_discard_earlier_cohorts_on_late_backend_or_metadata_failure(
         .map(|n| CString::new(format!("/dir-{n}")).unwrap())
         .collect();
     let options = vfsi_listing_options {
+        optional_attributes: 0,
         max_entries: dirs.len(),
         max_path_bytes: 4096,
         attributes: VFSI_ATTR_MODE | VFSI_ATTR_UID | VFSI_ATTR_GID,
@@ -2635,6 +2641,24 @@ fn indexed_listings_discard_earlier_cohorts_on_late_backend_or_metadata_failure(
 }
 
 #[test]
+fn listing_optional_owners_do_not_reject_other_fields() {
+    let dirs = [CString::new("/dir").unwrap()];
+    let fixture = ListingFixture::with_failure(1, AttrMask::UID, 0, None, false);
+    let (status, indices, results) = fixture.run(
+        &dirs,
+        &vfsi_listing_options {
+            max_entries: 1,
+            max_path_bytes: usize::MAX,
+            attributes: VFSI_ATTR_MODE,
+            optional_attributes: VFSI_ATTR_UID,
+        },
+    );
+    assert_eq!(status, 0);
+    assert_eq!(indices, [0]);
+    assert_eq!(results[0].completion, VFSI_LISTING_COMPLETE);
+}
+
+#[test]
 fn indexed_listing_projection_errors_preserve_backend_and_budget_error_precedence() {
     let dirs: Vec<_> = (0..65)
         .map(|n| CString::new(format!("/dir-{n}")).unwrap())
@@ -2650,6 +2674,7 @@ fn indexed_listing_projection_errors_preserve_backend_and_budget_error_precedenc
         let (status, indices, results) = fixture.run(
             &dirs,
             &vfsi_listing_options {
+                optional_attributes: 0,
                 max_entries,
                 max_path_bytes: usize::MAX,
                 attributes: VFSI_ATTR_MODE | VFSI_ATTR_UID,
@@ -3142,6 +3167,7 @@ fn indexed_listings_report_empty_duplicates_stop_and_reject_overflow_before_call
     }
     let dirs = [dir.as_ptr(), empty.as_ptr(), dir.as_ptr()];
     let mut options = vfsi_listing_options {
+        optional_attributes: 0,
         max_entries: 2,
         max_path_bytes: 18,
         attributes: VFSI_ATTR_MODE,

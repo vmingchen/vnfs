@@ -36,6 +36,7 @@ int vfsi_listdirs_from_cursors_with_ids(struct vfsi_fs *fs, const char *const *d
         return REAL(vfsi_listdirs_from_cursors_with_ids)(fs, dirs, seeds, count,
                                                         options, cb, data, results);
     struct vfsi_attrs attrs = { .struct_size = sizeof(attrs), .abi_version = VFSI_ABI_VERSION,
+                               .returned = VFSI_ATTR_MODE | VFSI_ATTR_FILEID | VFSI_ATTR_BLOCKS | VFSI_ATTR_SIZE,
                                .ftype = 1, .mode = 0100644, .nlink = 1 };
     struct vfsi_object_id id = { .struct_size = sizeof(id), .version = VFSI_OBJECT_ID_VERSION,
                                  .namespace_id = 1 };

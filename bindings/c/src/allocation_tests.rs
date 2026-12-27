@@ -76,6 +76,7 @@ fn indexed_listing_allocation_profile() {
     let backend = vfsi_posix::backend(root.path()).unwrap();
     let fs = make_fs(Box::new(backend), PathBuf::from("/"), PathBuf::from("/"));
     let options = vfsi_listing_options {
+        optional_attributes: 0,
         max_entries: usize::MAX,
         max_path_bytes: usize::MAX,
         attributes: VFSI_ATTR_MODE | VFSI_ATTR_SIZE,

@@ -31,6 +31,11 @@ Applications that keep VFSI optional at runtime can include
 call `vfsi_validate_listing(&results[i], received[i])` for each input before
 publishing buffered rows. Even an empty directory must report completion.
 
+For shallow listings, put mandatory fields in `attributes` and best-effort
+fields in `optional_attributes`. Check `attrs->returned` before using a
+best-effort field. Missing optional values leave the rest of the listing usable.
+MODE and any requested scoped identity are mandatory.
+
 The helper
 `vfsi_dynamic_load()` resolves the common optional port-facing symbols and
 checks the ABI once, so each application does not need to maintain its own

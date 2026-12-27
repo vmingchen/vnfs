@@ -200,6 +200,8 @@ pub struct vfsi_attrs {
     pub mode: u32,
     pub size: u64,
     pub nlink: u32,
+    /// Valid VFSI_ATTR_* fields. Missing values are not zero-valued observations.
+    pub returned: u32,
     pub fileid: u64,
     pub uid: u32,
     pub gid: u32,
@@ -336,6 +338,7 @@ impl vfsi_attrs {
             mode: a.mode,
             size: a.size,
             nlink: a.nlink,
+            returned: (a.returned & mask()).bits(),
             fileid: a.fileid,
             uid: a.uid,
             gid: a.gid,
@@ -645,7 +648,20 @@ pub type vfsi_indexed_read_paths_cb =
 pub struct vfsi_listing_options {
     pub max_entries: usize,
     pub max_path_bytes: usize,
+    /// Required fields. MODE is always required.
     pub attributes: u32,
+    /// Additional fields to request when available. Check vfsi_attrs.returned.
+    pub optional_attributes: u32,
+}
+impl vfsi_listing_options {
+    fn requested(&self, required: AttrMask) -> Result<AttrMask, c_int> {
+        let fields =
+            required | AttrMask::from_bits(self.optional_attributes).ok_or(libc::EINVAL)?;
+        if !mask().contains(fields) {
+            return Err(libc::ENOTSUP);
+        }
+        Ok(fields | AttrMask::MODE)
+    }
 }
 /// Values of vfsi_listing_result.completion.
 pub const VFSI_LISTING_INCOMPLETE: u32 = 0;

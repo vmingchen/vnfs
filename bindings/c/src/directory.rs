@@ -196,16 +196,15 @@ unsafe fn cursor_snapshot<const IDS: bool>(
         let Some(fields) = AttrMask::from_bits(options.attributes) else {
             return libc::EINVAL;
         };
-        if !mask().contains(fields | AttrMask::MODE) {
-            return libc::ENOTSUP;
-        }
-        let fields = fields
-            | AttrMask::MODE
-            | if IDS {
-                AttrMask::identity()
-            } else {
-                AttrMask::empty()
-            };
+        let required = fields;
+        let fields = match options.requested(required) {
+            Ok(fields) => fields,
+            Err(code) => return code,
+        } | if IDS {
+            AttrMask::identity()
+        } else {
+            AttrMask::empty()
+        };
         // SAFETY: inputs are readable and immutable for the full exported call.
         let plan = match unsafe { plan_directories(fs, dirs, count) } {
             Ok(plan) => plan,
@@ -297,7 +296,7 @@ unsafe fn cursor_snapshot<const IDS: bool>(
                             ));
                         }
                         budget.charge(Some(path), 1)?;
-                        let (projected, name) = retain_listing_entry(&attrs, fields, &mut names)?;
+                        let (projected, name) = retain_listing_entry(&attrs, required, &mut names)?;
                         if let Some(ids) = &mut identities {
                             ids.push(vfsi_object_id::from_attrs(fs.namespace_id, &attrs)?);
                         }
@@ -418,6 +417,7 @@ mod tests {
     }
     fn options(max_entries: usize, max_path_bytes: usize) -> vfsi_listing_options {
         vfsi_listing_options {
+            optional_attributes: 0,
             max_entries,
             max_path_bytes,
             attributes: VFSI_ATTR_MODE | VFSI_ATTR_SIZE,

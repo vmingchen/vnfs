@@ -303,15 +303,15 @@ unsafe fn listdirs_snapshot(
         let Some(fields) = AttrMask::from_bits(options.attributes) else {
             return libc::EINVAL;
         };
-        if !mask().contains(fields | AttrMask::MODE) {
-            return libc::ENOTSUP;
-        }
-        let fields = fields
-            | if include_identity {
-                AttrMask::identity()
-            } else {
-                AttrMask::empty()
-            };
+        let required = fields;
+        let fields = match options.requested(required) {
+            Ok(fields) => fields,
+            Err(code) => return code,
+        } | if include_identity {
+            AttrMask::identity()
+        } else {
+            AttrMask::empty()
+        };
         // SAFETY: the exported pointer contract keeps all inputs live for the call.
         let plan = match unsafe { plan_directories(fs, dirs, count) } {
             Ok(plan) => plan,
@@ -356,16 +356,18 @@ unsafe fn listdirs_snapshot(
                                     return false;
                                 }
                                 if projection_error.is_none() {
-                                    let prepared = retain_listing_entry(attrs, fields, &mut names)
-                                        .and_then(|entry| {
-                                            if let Some(identities) = &mut identities {
-                                                identities.push(vfsi_object_id::from_attrs(
-                                                    fs.namespace_id,
-                                                    attrs,
-                                                )?);
-                                            }
-                                            Ok(entry)
-                                        });
+                                    let prepared = retain_listing_entry(
+                                        attrs, required, &mut names,
+                                    )
+                                    .and_then(|entry| {
+                                        if let Some(identities) = &mut identities {
+                                            identities.push(vfsi_object_id::from_attrs(
+                                                fs.namespace_id,
+                                                attrs,
+                                            )?);
+                                        }
+                                        Ok(entry)
+                                    });
                                     match prepared {
                                         Ok((attrs, name)) => {
                                             rows.push((attrs, name, indices.as_slice()));

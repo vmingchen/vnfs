@@ -8,7 +8,7 @@ struct vfsi_fs;
 struct vfsi_attrs {
     uint32_t struct_size, abi_version, ftype, mode;
     uint64_t size;
-    uint32_t nlink;
+    uint32_t nlink, returned;
     uint64_t fileid;
     uint32_t uid, gid;
     uint64_t blocks;

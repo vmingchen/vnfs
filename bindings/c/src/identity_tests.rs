@@ -691,6 +691,7 @@ fn identity_listings_share_aliases_and_validate_cohort_before_delivery() {
     let fs = local(root.path(), "/view");
     let dirs = [c"/view".as_ptr(), c"/view".as_ptr()];
     let mut options = vfsi_listing_options {
+        optional_attributes: 0,
         max_entries: 4,
         max_path_bytes: 4096,
         attributes: VFSI_ATTR_MODE | VFSI_ATTR_SIZE | VFSI_ATTR_FILEID,
@@ -748,6 +749,7 @@ fn identity_listings_never_query_attrs_and_missing_identity_fails_before_deliver
         let (fs, calls) = fake(missing, false, false);
         let dirs = [c"/".as_ptr()];
         let options = vfsi_listing_options {
+            optional_attributes: 0,
             max_entries: 10,
             max_path_bytes: 4096,
             attributes: VFSI_ATTR_MODE,
@@ -856,6 +858,7 @@ fn live_inline_listing_identity_matches_queries_on_both_nfs_versions() {
     let croot = CString::new(root.path().as_os_str().as_bytes()).unwrap();
     let source = root.path().join("source");
     let options = vfsi_listing_options {
+        optional_attributes: 0,
         max_entries: 2,
         max_path_bytes: 4096,
         attributes: VFSI_ATTR_MODE | VFSI_ATTR_SIZE | VFSI_ATTR_FILEID,
@@ -920,6 +923,7 @@ fn cursor_identity_uses_inline_attrs_without_getattr_and_rejects_missing_ids() {
         let mut results = [vfsi_listing_result::default()];
         let mut ids = Vec::<vfsi_object_id>::new();
         let options = vfsi_listing_options {
+            optional_attributes: 0,
             max_entries: 20,
             max_path_bytes: 4096,
             attributes: VFSI_ATTR_MODE | VFSI_ATTR_FILEID,
