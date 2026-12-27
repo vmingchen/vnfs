@@ -123,6 +123,10 @@ pub struct IndexWriter {
 impl IndexWriter {
     /// Start a new generation in the target directory.
     pub fn new(path: &Path) -> io::Result<Self> {
+        // absolute() can turn "index/." into "index", changing the rename target.
+        if vfsi_core::path::requires_directory(path) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
         // Use distinct punctuation even on case-insensitive filesystems.
         let prefix = if name.as_encoded_bytes().starts_with(b".") {
@@ -211,6 +215,20 @@ mod tests {
         fs::remove_file(&alias)?;
         fs::hard_link(&p, &alias)?;
         assert!(Backing::open(&alias, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn index_rejects_directory_spellings_before_creating_a_temporary() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("index");
+        fs::write(&target, b"old")?;
+        for name in ["index/.", "index/", "index/.."] {
+            let result = IndexWriter::new(&root.path().join(name));
+            assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+            assert_eq!(fs::read(&target)?, b"old");
+            assert_eq!(root.path().read_dir()?.count(), 1);
+        }
         Ok(())
     }
 

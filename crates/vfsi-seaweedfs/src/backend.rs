@@ -91,6 +91,17 @@ impl HandleBackend for SeaweedFs {
     }
 }
 
+// insert_fd uses every positive i32. Check the table first because a successful
+// create or truncate is already visible by the time we register the handle.
+fn check_descriptor_capacity(count: usize) -> OpResult<()> {
+    if count >= i32::MAX as usize {
+        return Err(OpError::not_attempted(IoError::from_raw_os_error(
+            libc::EMFILE,
+        )));
+    }
+    Ok(())
+}
+
 struct Cursor {
     path: String,
     pending: Arc<Vec<Entry>>,
@@ -172,6 +183,7 @@ impl VectorBackend for SeaweedFs {
                 }
                 let old = objects.next().unwrap();
                 let path = self.path(paths[i]).map_err(OpError::not_attempted)?;
+                check_descriptor_capacity(self.handles.len())?;
                 let old = if seen.contains(&path) {
                     self.driver.run(self.remote.object(&path))
                 } else {
@@ -181,19 +193,17 @@ impl VectorBackend for SeaweedFs {
                     seen.insert(path.clone());
                 }
                 let object = self.open_object(&path, old, flags, modes[i])?;
-                let fd = self.next;
-                self.next = fd
-                    .checked_add(1)
-                    .ok_or_else(|| failed(IoError::from_raw_os_error(libc::EMFILE)))?;
-                self.handles.insert(
-                    fd,
+                let fd = vfsi_core::insert_fd(
+                    &mut self.next_fd,
+                    &mut self.handles,
                     Handle {
                         object,
                         path: Some(path),
                         flags,
                         offset: 0,
                     },
-                );
+                )
+                .map_err(failed)?;
                 Ok(FileOperand::from_fd(fd))
             })
             .collect())
@@ -635,5 +645,44 @@ impl SeaweedFs {
             }
         }
         Ok(data.into_iter().map(|r| r.map_err(failed)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_descriptor_table_rejects_open_before_publication() {
+        check_descriptor_capacity(i32::MAX as usize - 1).unwrap();
+        let error = check_descriptor_capacity(i32::MAX as usize).unwrap_err();
+        assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+        assert_eq!(error.cause().raw_os_error(), Some(libc::EMFILE));
+    }
+
+    #[test]
+    #[ignore = "requires a live disposable filer"]
+    fn live_open_wraps_without_replacing_an_existing_handle() -> IoResult<()> {
+        let address = std::env::var("VFSI_SEAWEEDFS").unwrap();
+        let admin = SeaweedFs::connect(address.clone())?;
+        let root = format!("/vfsi-wrap-{}", std::process::id());
+        admin.mkdir(&root)?;
+        let mut fs = SeaweedFs::builder(address)
+            .root(&root)
+            .connect()?
+            .into_inner()
+            .unwrap();
+        let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY;
+        let first = fs.open_path_impl(VfPathBase::Cwd, Path::new("first"), flags, 0o644)?;
+        assert_eq!(first.fd(), Some(1));
+        fs.next_fd = i32::MAX;
+        let second = fs.open_path_impl(VfPathBase::Cwd, Path::new("second"), flags, 0o644)?;
+        assert_eq!(second.fd(), Some(2));
+        assert_eq!(fs.operand(&first)?, format!("{root}/first"));
+        assert_eq!(fs.operand(&second)?, format!("{root}/second"));
+        fs.close_impl(&first)?;
+        fs.close_impl(&second)?;
+        admin.remove_tree(root)?;
+        Ok(())
     }
 }

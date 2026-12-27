@@ -61,7 +61,7 @@ pub struct SeaweedFs {
     cache: Option<Cache>,
     root: PathBuf,
     handles: HashMap<i32, Handle>,
-    next: i32,
+    next_fd: i32,
 }
 /// A cloneable, synchronous client sharing one connection.
 pub type Client = FsClient<SeaweedFs>;
@@ -253,7 +253,7 @@ impl Builder {
             cache,
             root: root.into(),
             handles: HashMap::new(),
-            next: 1,
+            next_fd: 0,
         }))
     }
 }
