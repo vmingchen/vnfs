@@ -59,12 +59,15 @@ pub mod seaweedfs {
 
 /// Access Linux paths through the kernel or route supported NFS mounts directly.
 ///
-/// [`mounted::Auto`] selects a route for each operation. Use
+/// [`mounted::Auto`] selects a route for each operation. Pin one backend
+/// with [mounted::MountSession], or use
 /// [`crate::posix::Posix`] to keep all I/O on the kernel path. Direct NFS
 /// clients do not share the kernel's caches.
 #[cfg(all(feature = "auto", target_os = "linux"))]
 pub mod mounted {
+    mod session;
     pub use crate::auto::{Auto, AutoDir, AutoFile, AutoRoute};
+    pub use session::{Backend, MountClient, MountSession};
 }
 
 /// Access local files and mounted filesystems through the operating system.
