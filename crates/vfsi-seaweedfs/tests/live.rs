@@ -1230,3 +1230,89 @@ fn interleaved_bulk_and_small_batches_scatter_around_over_limit_slots() -> Resul
     admin.remove_tree(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn recursive_inventory_matches_directory_pages() -> Result {
+    let (admin, root) = fixture("inventory");
+    admin
+        .tree_builder(format!("{root}/reports"))
+        .add_directory("a/nested/empty")
+        .add_directory("a-b")
+        .add_file("a/nested/file", b"payload")
+        .add_symlink("link", "a")
+        .build()?;
+    let metrics = vfsi_seaweedfs::Metrics::default();
+    let reader = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .root(&root)
+        .read_only()
+        .metrics(metrics.clone())
+        .connect()?;
+    // Exclude connection setup from the operation count.
+    reader.attrs("reports")?;
+    let calls = metrics.filer_calls();
+    let mut native = reader.tree("reports")?;
+    if std::env::var_os("VFSI_EXPECT_RECURSIVE").is_some() {
+        assert_eq!(metrics.filer_calls() - calls, 2);
+    }
+    let mut paged = reader.tree_with(
+        "reports",
+        ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN),
+    )?;
+    for tree in [&mut native, &mut paged] {
+        tree.sort_by(|l, r| l.path.cmp(&r.path));
+    }
+    assert_eq!(native, paged);
+    assert_eq!(native.len(), 5);
+    if std::env::var_os("VFSI_EXPECT_RECURSIVE_NEVER").is_some() {
+        let calls = metrics.filer_calls();
+        reader.tree("reports")?;
+        let ordinary = metrics.filer_calls();
+        reader.tree_with("reports", Attributes::stat())?;
+        assert_eq!(ordinary - calls, metrics.filer_calls() - ordinary);
+    }
+    assert!(reader.tree("reports/a-b")?[0].entries.is_empty());
+    assert_eq!(
+        reader.tree("absent").unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    for path in ["reports/link", "reports/a/nested/file"] {
+        assert_eq!(
+            reader.tree(path).unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+    }
+    for limits in [
+        ResourceLimits::default().with_max_directory_entries(2),
+        ResourceLimits::default().with_max_directory_path_bytes(15),
+        ResourceLimits::default().with_max_walk_depth(DepthLimit::new(1).unwrap()),
+    ] {
+        let bounded = reader.clone().with_limits(limits);
+        assert_eq!(
+            bounded.tree("reports").unwrap_err().kind(),
+            ErrorKind::FileTooLarge
+        );
+    }
+    if std::env::var_os("VFSI_EXPECT_RECURSIVE").is_some() {
+        // Force an exclusive full-path continuation within a nested directory.
+        let paths: Vec<_> = (0..513)
+            .map(|i| format!("{root}/reports/a/nested/{i:03}"))
+            .collect();
+        admin.vwrite(
+            &paths
+                .iter()
+                .map(|p| (p, b"".as_slice()))
+                .collect::<Vec<_>>(),
+        )?;
+        let calls = metrics.filer_calls();
+        let mut native = reader.tree("reports")?;
+        assert_eq!(metrics.filer_calls() - calls, 3);
+        let mut paged = reader.tree_with("reports", Attributes::stat())?;
+        for tree in [&mut native, &mut paged] {
+            tree.sort_by(|l, r| l.path.cmp(&r.path));
+        }
+        assert_eq!(native, paged);
+    }
+    admin.remove_tree(root)?;
+    Ok(())
+}

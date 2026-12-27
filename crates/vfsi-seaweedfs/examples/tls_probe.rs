@@ -45,6 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let reader = connect(scoped()?.with_volume_endpoints(["127.0.0.1:18097"])?)?;
     assert_eq!(reader.list("/")?.len(), 2);
+    // Scoped tokens authorize ordinary listings but deny recursive RPCs.
+    assert_eq!(reader.tree("/")?[0].entries.len(), 2);
     let data = std::fs::read("expected.bin")?;
     let file = reader.open("data")?;
     let small = reader.vread_ops(

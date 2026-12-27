@@ -487,6 +487,17 @@ pub trait VectorBackend: HandleBackend {
         )
     }
 
+    /// Optional complete inventory for default tree collection. Match
+    /// portable metadata, never descend through links and enforce all limits.
+    /// Return Ok(None) to use the portable walker instead.
+    fn native_tree_impl(
+        &mut self,
+        _root: &Path,
+        _limits: ResourceLimits,
+    ) -> IoResult<Option<Vec<vfsi_core::api::DirectoryListing>>> {
+        Ok(None)
+    }
+
     fn directory_page_batch_size(&self) -> usize {
         crate::backend::helpers::directory_page_batch_size_default(self)
     }

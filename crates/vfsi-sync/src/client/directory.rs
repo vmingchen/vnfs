@@ -3,6 +3,13 @@
 use super::*;
 
 impl<F: VectorBackend> FsClient<F> {
+    pub(crate) fn collect_native_tree(
+        &self,
+        root: &Path,
+    ) -> IoResult<Option<Vec<vfsi_core::api::DirectoryListing>>> {
+        self.lock()?.native_tree_impl(root, self.limits())
+    }
+
     /// Maximum safe cohort size for incremental directory paging.
     #[doc(hidden)]
     pub fn directory_page_batch_size(&self) -> IoResult<usize> {

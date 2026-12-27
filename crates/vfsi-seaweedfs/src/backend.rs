@@ -294,6 +294,18 @@ impl VectorBackend for SeaweedFs {
         self.finish_page(dir, masks, page_size, page)
     }
 
+    fn native_tree_impl(
+        &mut self,
+        root: &Path,
+        limits: ResourceLimits,
+    ) -> IoResult<Option<Vec<api::DirectoryListing>>> {
+        if !self.read_only || self.cache.is_some() {
+            return Ok(None);
+        }
+        let path = self.path(root)?;
+        self.driver.run(self.remote.inventory(root, &path, limits))
+    }
+
     fn directory_page_batch_size(&self) -> usize {
         self.remote.policy.concurrency.min(32)
     }

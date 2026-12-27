@@ -173,6 +173,13 @@ pub trait Vfsi {
     /// A directory handle that retains its identity across renames.
     type Dir: OpenedDir + 'static;
 
+    /// Collect a default tree under the client's traversal limits. Return
+    /// None to use portable paging. No results are delivered before success.
+    #[doc(hidden)]
+    fn native_tree(&self, _root: &Path) -> IoResult<Option<Vec<super::DirectoryListing>>> {
+        Ok(None)
+    }
+
     /// Look up one child without following symlinks in the parent or leaf.
     /// Return None only if the portable parent-page fallback is needed.
     #[doc(hidden)]

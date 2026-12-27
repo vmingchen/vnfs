@@ -175,8 +175,8 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`vread`](Self::vread) | Read multiple complete files as bytes in input order. |
 /// | [`vread_each`](Self::vread_each) | Read whole files and keep each successful file alongside any errors. |
 /// | [`vread_each_with`](Self::vread_each_with) | Read whole files with one outcome per path under a shared byte limit. |
-/// | [`vprefetch`](Self::vprefetch) | Read eligible small files and keep metadata for skipped entries. |
-/// | [`vprefetch_entries`](Self::vprefetch_entries) | Reuse directory metadata when selecting files to read. |
+/// | [`vprefetch`](Self::vprefetch) | Fetch metadata for every path and contents for regular files that fit. |
+/// | [`vprefetch_entries`](Self::vprefetch_entries) | Prefetch from directory entries without querying metadata again. |
 /// | [`vread_with`](Self::vread_with) | Read multiple complete files under a shared byte budget. |
 /// | [`vread_to_strings`](Self::vread_to_strings) | Read multiple complete files as UTF-8 text in input order. |
 /// | [`vread_to_strings_with`](Self::vread_to_strings_with) | Read multiple UTF-8 files under a shared byte budget. |
@@ -221,12 +221,12 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`vtree_with`](Self::vtree_with) | Collect several trees with selected metadata and shared traversal limits. |
 /// | [`walk`](Self::walk) | Visit entries or traversal events under one root, optionally recursively. |
 /// | [`walk_by`](Self::walk_by) | Walk depth first with a custom sibling order. |
-/// | [`walk_results`](Self::walk_results) | Handle entries and recoverable errors in one callback. |
+/// | [`walk_results`](Self::walk_results) | Handle entries and recoverable errors in a single callback. |
 /// | [`walk_with_errors`](Self::walk_with_errors) | Decide which directory listing errors to skip during a walk. |
 /// | [`walk_entries`](Self::walk_entries) | Visit one entry at a time across multiple roots. |
 /// | [`walk_pages`](Self::walk_pages) | Visit one page of entries at a time across multiple roots. |
-/// | [`walk_ordered_recoverable`](Self::walk_ordered_recoverable) | Recover the unvisited directories after interruption. |
 /// | [`walk_ordered`](Self::walk_ordered) | Walk one tree depth-first with custom sorting and descent rules. |
+/// | [`walk_ordered_recoverable`](Self::walk_ordered_recoverable) | Recover undelivered subtree roots after an ordered walk fails. |
 ///
 /// ## Open and close files
 ///
@@ -274,6 +274,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | --- | --- |
 /// | [`vcopy`](Self::vcopy) | Copy multiple file pairs, following source symlinks. |
 /// | [`vcopy_with`](Self::vcopy_with) | Copy file pairs with a shared source symlink policy. |
+/// | [`vstage_copy`](Self::vstage_copy) | Copy regular files to exclusive temporary siblings for later publication. |
 /// | [`vrename`](Self::vrename) | Move multiple entries using the default replacement rules. |
 /// | [`vrename_with`](Self::vrename_with) | Set replacement, exchange or destination checks for multiple renames. |
 ///
@@ -1033,6 +1034,11 @@ pub trait VfsiExt: Vfsi {
         options: impl Into<crate::api::ListDirOptions>,
     ) -> IoResult<Vec<DirectoryListing>> {
         let options = options.into();
+        if options == crate::api::ListDirOptions::new()
+            && let Some(tree) = self.native_tree(path.as_ref())?
+        {
+            return Ok(tree);
+        }
         let mut tree = Vec::new();
         scalar(listings::collect_trees(
             self,

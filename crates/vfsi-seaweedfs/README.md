@@ -70,10 +70,15 @@ to release unused pages between reads.
 | --- | --- |
 | `vattrs`, `vread`, `vread_each` | Up to 256 exact lookup keys per RPC, with shared volume routes. Sorted sibling attributes can use one directory scan. Whole-file and positioned batches adapt concurrency to the requested sizes. |
 | `vattrs_nofollow`, `vread_link` | Inspect symlink metadata and read the stored targets in batches. Targets are returned literally, including absolute paths and `..` components. The client never traverses them. |
-| `vlist`, `tree`, `walk` | Fetch sibling pages concurrently (up to the configured concurrency, capped at 32). Fetch up to 1,024 entries plus a lookahead row per RPC and return at most 512 per page. The cursor resumes after the last name. Concurrent edits can change later pages. |
+| `tree` | Uncached read-only clients can collect an entire subtree with `ListEntriesRecursive` (up to 512 entries per call) and a root check. Filers without a recursive index, remote mounts, tokens denied recursive RPCs and custom traversal options use ordinary directory pages. |
+| `vlist`, `walk`, paged `tree` | Fetch sibling pages concurrently (up to the configured concurrency, capped at 32). Fetch up to 1,024 entries plus a lookahead row per RPC and return at most 512 per page. The cursor resumes after the last name. Concurrent edits can change later pages. |
 | `vopen`, `vread_ops`, `vwrite_ops`, `vclose` | Client-local handles, offsets and append. Cursor-dependent operations run in order. |
 | `vwrite`, `copy` | Upload new 4 MiB chunks and publish through CreateEntry. Offset writes reuse untouched chunks and preserve sparse holes. Copies transfer bytes through the client. |
 | `tree_builder`, rename, recursive removal | Default strict merge, skip, replace, fresh trees and no-replace rename. Directory publication inherits the filer's storage and transaction guarantees. |
+
+A filer can report that its entire store lacks recursive listing support.
+The client remembers that answer until reconnect. A refusal for one subtree
+does not disable recursive listings elsewhere.
 
 Import `VfsiExt` for application batches, `Vfsi` for low-level operations
 and `ScalarExt` for single paths. Use `cargo doc -p vfsi-seaweedfs --open`

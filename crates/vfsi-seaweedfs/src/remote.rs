@@ -1,5 +1,6 @@
 use super::*;
 mod endpoint;
+mod inventory;
 mod manifest;
 pub(super) use endpoint::valid_endpoint;
 mod origins;
@@ -20,6 +21,22 @@ use tokio::time::Instant;
 use tonic::codegen::{Bytes, http};
 use tonic::transport::{Channel, Endpoint};
 pub(super) use watch::Watch;
+
+// Don't pin inline content, extended attributes or remote storage descriptors
+// for the lifetime of a paging cursor or a recursive listing.
+fn listing_entry(e: Entry) -> Entry {
+    let mut attrs = e.attributes;
+    if let Some(a) = &mut attrs {
+        a.file_size = a.file_size.max(e.content.len() as u64);
+    }
+    Entry {
+        name: e.name,
+        hard_link_counter: e.hard_link_counter,
+        is_directory: e.is_directory,
+        attributes: attrs,
+        ..Default::default()
+    }
+}
 
 struct Transfer {
     blocks: Option<Cache>,
@@ -264,6 +281,7 @@ pub(crate) struct Remote {
     pub(super) policy: ReadPolicy,
     pub filer: pool::Filer,
     pool: Option<Arc<pool::Pool>>,
+    recursive_disabled: bool,
     uploads: Volumes,
     cipher: bool,
     small: Volumes,
@@ -606,6 +624,7 @@ impl Remote {
             Self {
                 cache: None,
                 pool: None,
+                recursive_disabled: false,
                 metrics: metrics.cloned(),
                 policy,
                 filer,
@@ -822,19 +841,7 @@ impl Remote {
                 {
                     break;
                 }
-                // Don't pin inline content, extended attributes or remote
-                // storage descriptors for the lifetime of a paging cursor.
-                let mut attrs = e.attributes;
-                if let Some(a) = &mut attrs {
-                    a.file_size = a.file_size.max(e.content.len() as u64);
-                }
-                rows.push(Entry {
-                    name: e.name,
-                    hard_link_counter: e.hard_link_counter,
-                    is_directory: e.is_directory,
-                    attributes: attrs,
-                    ..Default::default()
-                });
+                rows.push(listing_entry(e));
             }
             IoResult::Ok(())
         })

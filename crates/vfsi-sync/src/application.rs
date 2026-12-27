@@ -682,6 +682,10 @@ impl<F: crate::backend::VectorBackend + 'static> Vfsi for crate::FsClient<F> {
         self.observe_rename(path.as_ref())
     }
 
+    fn native_tree(&self, root: &Path) -> IoResult<Option<Vec<vfsi_core::api::DirectoryListing>>> {
+        self.collect_native_tree(root)
+    }
+
     fn strict_child_attrs(
         &self,
         parent: &Path,
