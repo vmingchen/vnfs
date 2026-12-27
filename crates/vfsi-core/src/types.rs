@@ -1054,6 +1054,38 @@ impl DirEntry {
         self.path.file_name()
     }
 
+    /// Stably sort entries by final filename, preserving equal names in input order.
+    /// Entries without a filename sort first. Sorting a [`crate::api::CursorListing`]
+    /// this way preserves the association between each child and its cursor.
+    pub fn sort_by_file_name(entries: &mut [Self]) {
+        if entries.len() < 2 {
+            return;
+        }
+        // For siblings with an identical raw prefix, compare just the last
+        // component without parsing both paths again at every comparison.
+        #[cfg(unix)]
+        {
+            fn prefix(entry: &DirEntry) -> Option<&[u8]> {
+                entry
+                    .path
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .strip_suffix(entry.file_name()?.as_encoded_bytes())
+            }
+            if let Some(parent) = prefix(&entries[0])
+                && entries[1..].iter().all(|e| prefix(e) == Some(parent))
+            {
+                let start = parent.len();
+                entries.sort_by(|a, b| {
+                    a.path.as_os_str().as_encoded_bytes()[start..]
+                        .cmp(&b.path.as_os_str().as_encoded_bytes()[start..])
+                });
+                return;
+            }
+        }
+        entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    }
+
     /// Check the final name and parent with a single reverse component scan.
     pub(crate) fn is_child_of(&self, parent: &Path) -> bool {
         crate::path::is_child_of(&self.path, parent)

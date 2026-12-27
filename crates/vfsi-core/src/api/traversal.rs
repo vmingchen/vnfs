@@ -186,7 +186,7 @@ pub(super) fn walk_configured(
                     })?;
                 }
                 if sort_by_name {
-                    entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+                    DirEntry::sort_by_file_name(&mut entries);
                 }
                 let child_depth = event.depth + 1;
                 pending.push(event);
@@ -230,6 +230,21 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn file_name_order_handles_siblings_and_mixed_paths() {
+        for paths in [
+            ["/d/z", "/d/a", "/d/a.b", "/d/b"],
+            ["/a/z", "/b/a", "/", "/c/a"],
+            ["/d//z", "/d/a/.", "/d/b/", "/d/a"],
+        ] {
+            let mut entries = paths.map(|path| entry(path, false));
+            let mut expected = entries.clone();
+            expected.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            DirEntry::sort_by_file_name(&mut entries);
+            assert_eq!(entries, expected);
+        }
     }
 
     #[test]
