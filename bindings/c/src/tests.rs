@@ -942,7 +942,7 @@ impl ListingFixture {
         ];
         let mut indices = Vec::<usize>::new();
         let status = unsafe {
-            vfsi_vlist(
+            vfsi_vvisit(
                 self.fs,
                 pointers.as_ptr(),
                 std::ptr::null_mut(),
@@ -3187,7 +3187,7 @@ fn indexed_listings_report_empty_duplicates_stop_and_reject_overflow_before_call
     let run = |options: &vfsi_listing_options,
                seen: &mut Seen,
                results: &mut [vfsi_listing_result; 3]| unsafe {
-        vfsi_vlist(
+        vfsi_vvisit(
             fs,
             dirs.as_ptr(),
             std::ptr::null_mut(),
@@ -3226,7 +3226,7 @@ fn indexed_listings_report_empty_duplicates_stop_and_reject_overflow_before_call
     seen.stop = false;
     assert_eq!(
         unsafe {
-            vfsi_vlist(
+            vfsi_vvisit(
                 fs,
                 bad_dirs.as_ptr(),
                 std::ptr::null_mut(),

@@ -27,7 +27,7 @@ POSIX.1-2008 declarations before any system header, for example with
 `cc -std=c11 -D_POSIX_C_SOURCE=200809L -I path/to/include -c consumer.c`.
 
 Applications that keep VFSI optional at runtime can include
-`include/vfsi_dynamic.h` after the library is installed. After a successful listing,
+`include/vfsi_dynamic.h` after the library is installed. After a successful `vfsi_vvisit`,
 call `vfsi_validate_listing(&results[i], received[i])` for each input before
 publishing buffered rows. Even an empty directory must report completion.
 
@@ -271,7 +271,7 @@ values with kernel device IDs.
 
 ## Retained directory cohorts
 
-Use `vfsi_vlist` for a bounded shallow scan. Pass null cursors and zero flags
+Use `vfsi_vvisit` for a bounded shallow scan. Pass null cursors and zero flags
 for ordinary paths. Supply a cursor array and `VFSI_LIST_CHILDREN` to retain
 selected subdirectories for later descent. Free unused children with
 `vfsi_dir_cursor_free`. Add `VFSI_LIST_IDENTITIES` when rows need borrowed
@@ -280,11 +280,17 @@ before delivery lets applications fall back to a native scan.
 
 ### Keep directory entries after a listing
 
-Include `vfsi_snapshot.h` and call `vfsi_vsnapshot` to keep a bounded group
-of shallow listings. Each directory owns a row array and a compact name buffer.
-Read a name with `vfsi_snapshot_name`, move a selected directory's cursor with
-`vfsi_snapshot_take`, and release each directory with `vfsi_snapshot_free`.
-The helper discards the entire group on errors or incomplete delivery.
+Call `vfsi_vlist` with a writable cursor array for a complete, owned listing
+per operand. Start with null cursor slots. Read `list.entries[i].name` and
+`name_len` while the listing lives. Each directory has its own name buffer
+and optional identity array. Release even empty listings with
+`vfsi_listing_free(&list)`. Release any seeds left after preflight rejection.
+
+The `vfsi_snapshot.h` helpers move child cursors out with
+`vfsi_listing_take_cursor` and scatter a bounded group to separate slots
+with `vfsi_vsnapshot`. They validate original path lengths before exposing
+any directory. For cursor-based `vfsi_vvisit`, rows for each operand arrive
+together in input order.
 
 ### Prefetch from existing metadata
 

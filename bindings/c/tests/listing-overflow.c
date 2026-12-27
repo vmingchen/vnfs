@@ -28,16 +28,12 @@ struct vfsi_result vfsi_vread_each(struct vfsi_fs *fs, const char *const *paths,
     void *data, struct vfsi_result *results)
 { return REAL(vfsi_vread_each)(fs, paths, count, total, limit, cb, data, results); }
 
-int vfsi_vlist(struct vfsi_fs *fs, const char *const *dirs,
+int vfsi_vvisit(struct vfsi_fs *fs, const char *const *dirs,
     struct vfsi_dir_cursor **seeds, size_t count, const struct vfsi_listing_options *options, uint32_t flags,
-    vfsi_vlist_cb cb, void *data, struct vfsi_listing_result *results)
+    vfsi_vvisit_cb cb, void *data, struct vfsi_listing_result *results)
 {
-    if ((flags & VFSI_LIST_CHILDREN) && options->optional_attributes) {
-        fprintf(stderr, "test: rsync listing overflow\n");
-        return options->max_entries < 200001 ? EFBIG : EINVAL;
-    }
     if (options->attributes == VFSI_ATTR_MODE)
-        return REAL(vfsi_vlist)(fs, dirs, seeds, count,
+        return REAL(vfsi_vvisit)(fs, dirs, seeds, count,
                                                         options, flags, cb, data, results);
     struct vfsi_attrs attrs = { .struct_size = sizeof(attrs), .abi_version = VFSI_ABI_VERSION,
                                .returned = VFSI_ATTR_MODE | VFSI_ATTR_FILEID | VFSI_ATTR_BLOCKS | VFSI_ATTR_SIZE,
@@ -54,10 +50,20 @@ int vfsi_vlist(struct vfsi_fs *fs, const char *const *dirs,
         results[i] = (struct vfsi_listing_result){0};
     }
     for (size_t i = 0; i < total; i++) {
-        size_t index = i % count;
+        size_t index = i * count / total;
         results[index].delivered++;
         if (!cb(index, dirs[index], "prefix", &attrs, &id, NULL, data)) return 0;
     }
     for (size_t i = 0; i < count; i++) results[i].completion = VFSI_LISTING_COMPLETE;
     return 0;
+}
+
+void vfsi_listing_free(struct vfsi_listing *s) { REAL(vfsi_listing_free)(s); }
+int vfsi_vlist(struct vfsi_fs *fs, const char *const *dirs,
+    struct vfsi_dir_cursor **seeds, size_t count, const struct vfsi_listing_options *options,
+    uint32_t flags, struct vfsi_listing *results)
+{
+    (void)fs; (void)dirs; (void)seeds; (void)count; (void)flags; (void)results;
+    fprintf(stderr, "test: rsync listing overflow\n");
+    return options->max_entries < 200001 ? EFBIG : EINVAL;
 }

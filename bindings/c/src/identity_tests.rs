@@ -701,7 +701,7 @@ fn identity_listings_share_aliases_and_validate_cohort_before_delivery() {
     let mut rows = Vec::<(usize, String, vfsi_attrs, vfsi_object_id)>::new();
     let data = &mut rows as *mut _ as *mut c_void;
     let run = |options: &vfsi_listing_options, results: &mut [vfsi_listing_result; 2]| unsafe {
-        vfsi_vlist(
+        vfsi_vvisit(
             fs,
             dirs.as_ptr(),
             std::ptr::null_mut(),
@@ -761,7 +761,7 @@ fn identity_listings_never_query_attrs_and_missing_identity_fails_before_deliver
         let mut result = vfsi_listing_result::default();
         let mut delivered = 0usize;
         let status = unsafe {
-            vfsi_vlist(
+            vfsi_vvisit(
                 fs,
                 dirs.as_ptr(),
                 std::ptr::null_mut(),
@@ -881,7 +881,7 @@ fn live_inline_listing_identity_matches_queries_on_both_nfs_versions() {
         let mut result = vfsi_listing_result::default();
         assert_eq!(
             unsafe {
-                vfsi_vlist(
+                vfsi_vvisit(
                     fs,
                     &croot.as_ptr(),
                     std::ptr::null_mut(),
@@ -938,7 +938,7 @@ fn cursor_identity_uses_inline_attrs_without_getattr_and_rejects_missing_ids() {
             attributes: VFSI_ATTR_MODE | VFSI_ATTR_FILEID,
         };
         let status = unsafe {
-            vfsi_vlist(
+            vfsi_vvisit(
                 fs,
                 dirs.as_ptr(),
                 cursors.as_mut_ptr(),

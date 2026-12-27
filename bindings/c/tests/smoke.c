@@ -199,7 +199,7 @@ int main(int argc, char **argv)
         struct vfsi_listing_options options = {
             .max_entries = 2, .max_path_bytes = 4096, .attributes = VFSI_ATTR_SIZE};
         struct vfsi_listing_result result;
-        rc = vfsi_vlist(fs, dirs, NULL, 1, &options, 0, list_one_indexed, &seen, &result);
+        rc = vfsi_vvisit(fs, dirs, NULL, 1, &options, 0, list_one_indexed, &seen, &result);
         if (rc == 0 && (result.completion != 1 || result.delivered != 1))
             return 1;
     } else {

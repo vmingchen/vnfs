@@ -99,7 +99,7 @@ fn indexed_listing_allocation_profile() {
     REQUESTS.with(|counts| counts.set((true, 0, 0)));
     // SAFETY: filesystem, arrays, callback count, and strings stay live and exclusive.
     let status = unsafe {
-        vfsi_vlist(
+        vfsi_vvisit(
             fs,
             pointers.as_ptr(),
             std::ptr::null_mut(),

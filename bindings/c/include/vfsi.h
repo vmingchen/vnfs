@@ -211,6 +211,11 @@ typedef struct vfsi_dir_cursor vfsi_dir_cursor;
 typedef struct vfsi_fs vfsi_fs;
 
 /**
+ * Opaque backing storage for one directory.
+ */
+typedef struct vfsi_listing_storage vfsi_listing_storage;
+
+/**
  * Uniform ABI-v4 result for scalar and vector operations.
  *
  * `index` is the function's count on success, the failing operation index on
@@ -298,6 +303,29 @@ typedef struct vfsi_object_id_op {
 } vfsi_object_id_op;
 
 /**
+ * One row borrowed from a complete listing. Name and optional identity
+ * expire when the listing is freed. Transfer a child by clearing its slot.
+ */
+typedef struct vfsi_entry {
+  const char *name;
+  size_t name_len;
+  struct vfsi_attrs attrs;
+  const struct vfsi_object_id *identity;
+  struct vfsi_dir_cursor *cursor;
+} vfsi_entry;
+
+/**
+ * Independently owned shallow listing. Do not copy or mutate except to
+ * take a cursor. A successful empty listing also owns storage.
+ */
+typedef struct vfsi_listing {
+  struct vfsi_entry *entries;
+  size_t count;
+  size_t path_bytes;
+  struct vfsi_listing_storage *storage;
+} vfsi_listing;
+
+/**
  * Aggregate limits for complete shallow vector listings. Zero is a zero
  * budget; SIZE_MAX explicitly opts out. MODE is always requested.
  */
@@ -314,13 +342,13 @@ typedef struct vfsi_listing_options {
   uint32_t optional_attributes;
 } vfsi_listing_options;
 
-typedef bool (*vfsi_vlist_cb)(size_t,
-                              const char*,
-                              const char*,
-                              const struct vfsi_attrs*,
-                              const struct vfsi_object_id*,
-                              struct vfsi_dir_cursor*,
-                              void*);
+typedef bool (*vfsi_vvisit_cb)(size_t,
+                               const char*,
+                               const char*,
+                               const struct vfsi_attrs*,
+                               const struct vfsi_object_id*,
+                               struct vfsi_dir_cursor*,
+                               void*);
 
 /**
  * Check completion against VFSI_LISTING_COMPLETE. Empty directories are explicitly
@@ -506,6 +534,34 @@ struct vfsi_result vfsi_fget_object_id(struct vfsi_fs *fs, int fd, struct vfsi_o
 void vfsi_dir_cursor_free(struct vfsi_dir_cursor *cursor);
 
 /**
+ * Release the listing and all untaken cursors. Clears the supplied slot.
+ *
+ * # Safety
+ * Supply null, a zeroed slot or an exclusively owned output of vfsi_vlist.
+ */
+void vfsi_listing_free(struct vfsi_listing *list);
+
+/**
+ * List up to VFSI_DIRECTORY_COHORT_MAX directories in input order. Results
+ * are all-or-nothing and independently releasable with vfsi_listing_free.
+ * Supply an array of null seeds for fresh operands. Seed ownership, flags
+ * and aggregate limits match vfsi_vvisit. A zero count accepts null arrays.
+ * path_bytes sums original directory and entry names including separators.
+ *
+ * # Safety
+ * Supply a live fs, readable options, count NUL-terminated paths and disjoint
+ * writable arrays of count cursor and output slots. Each non-null cursor must
+ * belong to this fs and operand. Release previous results before reusing slots.
+ */
+int vfsi_vlist(struct vfsi_fs *fs,
+               const char *const *dirs,
+               struct vfsi_dir_cursor **cursors,
+               size_t count,
+               const struct vfsi_listing_options *options,
+               uint32_t flags,
+               struct vfsi_listing *out);
+
+/**
  * Complete bounded shallow listings for an application-owned frontier.
  * Null cursor slots start fresh directory operands. Non-null slots must be
  * unique child seeds returned by this function for the same filesystem handle
@@ -522,7 +578,8 @@ void vfsi_dir_cursor_free(struct vfsi_dir_cursor *cursor);
  * Every non-null child passed to the callback transfers ownership to it,
  * including when it returns false. Retain admitted directories for later
  * descent; free excluded/unused children. Undelivered children are freed by
- * this function. The callback runs outside backend locks. False stops the
+ * this function. The callback runs outside backend locks.
+ * For cursor listings, rows are grouped in operand order. False stops the
  * entire cohort successfully, with stopped status even for empty directories.
  * Pass null cursors for path-only listings (duplicates count towards quotas).
  * Supply a writable array of at most VFSI_DIRECTORY_COHORT_MAX slots to use
@@ -536,15 +593,15 @@ void vfsi_dir_cursor_free(struct vfsi_dir_cursor *cursor);
  * cursor slots. Do not mutate arrays or release fs during callbacks. Borrowed
  * paths, names, attributes and identities expire on callback return.
  */
-int vfsi_vlist(struct vfsi_fs *fs,
-               const char *const *dirs,
-               struct vfsi_dir_cursor **cursors,
-               size_t count,
-               const struct vfsi_listing_options *options,
-               uint32_t flags,
-               vfsi_vlist_cb cb,
-               void *userdata,
-               struct vfsi_listing_result *results);
+int vfsi_vvisit(struct vfsi_fs *fs,
+                const char *const *dirs,
+                struct vfsi_dir_cursor **cursors,
+                size_t count,
+                const struct vfsi_listing_options *options,
+                uint32_t flags,
+                vfsi_vvisit_cb cb,
+                void *userdata,
+                struct vfsi_listing_result *results);
 
 /**
  * Return the ABI version implemented by the loaded library.

@@ -23,8 +23,11 @@ typedef struct vfsi_dynamic_api {
   int (*nfs_mount_info)(const char *, vfsi_nfs_mount_cb, void *);
   int (*listdir)(struct vfsi_fs *, const char *, vfsi_listdir_cb, void *);
   int (*vlist)(struct vfsi_fs *, const char *const *, struct vfsi_dir_cursor **,
+               size_t, const struct vfsi_listing_options *, uint32_t, struct vfsi_listing *);
+  void (*listing_free)(struct vfsi_listing *);
+  int (*vvisit)(struct vfsi_fs *, const char *const *, struct vfsi_dir_cursor **,
                size_t, const struct vfsi_listing_options *, uint32_t,
-               vfsi_vlist_cb, void *, struct vfsi_listing_result *);
+               vfsi_vvisit_cb, void *, struct vfsi_listing_result *);
   struct vfsi_result (*preadv_ex)(struct vfsi_fs *, struct vfsi_pread_op *, size_t, struct vfsi_io_result *);
   struct vfsi_result (*pwritev_ex)(struct vfsi_fs *, struct vfsi_pwrite_op *, size_t, struct vfsi_io_result *);
   void (*dir_cursor_free)(struct vfsi_dir_cursor *);
@@ -48,7 +51,7 @@ static inline int vfsi_validate_listing(const struct vfsi_listing_result *result
 
 /* Check both halves of the cursor ownership contract before dispatch. */
 static inline bool vfsi_has_directory_cursors(const vfsi_dynamic_api *api) {
-  return api && api->vlist && api->dir_cursor_free;
+  return api && api->vvisit && api->dir_cursor_free;
 }
 
 /* Release uniquely owned seeds from this library, including any left after
@@ -109,7 +112,9 @@ static inline int vfsi_dynamic_load(vfsi_dynamic_api *api, void *handle) {
   VFSI_DYNAMIC_SYMBOL(nfs_from_mount, 0);
   VFSI_DYNAMIC_SYMBOL(nfs_mount_info, 0);
   VFSI_DYNAMIC_SYMBOL(listdir, 0);
+  VFSI_DYNAMIC_SYMBOL(vvisit, 0);
   VFSI_DYNAMIC_SYMBOL(vlist, 0);
+  VFSI_DYNAMIC_SYMBOL(listing_free, 0);
   VFSI_DYNAMIC_SYMBOL(dir_cursor_free, 0);
   VFSI_DYNAMIC_SYMBOL(preadv_ex, 0);
   VFSI_DYNAMIC_SYMBOL(pwritev_ex, 0);

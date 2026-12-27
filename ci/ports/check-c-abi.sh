@@ -15,6 +15,7 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(handle && vfsi_dynamic_load(&api, handle) == 0);
+    assert(api.vlist && api.listing_free);
     assert(api.vread_each && vfsi_has_directory_cursors(&api));
     assert(!dlsym(handle, "vfsi_listdirs") && !dlsym(handle, "vfsi_listdirs_with_ids"));
     assert(!dlsym(handle, "vfsi_listdirs_from_cursors") &&

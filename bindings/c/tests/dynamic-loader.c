@@ -108,7 +108,7 @@ int main(void)
     assert(api.local_open_mount == NULL && api.nfs_open_mount_export == NULL);
     assert(api.preadv_ex == NULL && api.pwritev_ex == NULL);
     assert(api.nfs_from_mount == NULL && api.listdir == NULL);
-    assert(api.vlist == NULL && api.dir_cursor_free == NULL);
+    assert(api.vvisit == NULL && api.dir_cursor_free == NULL);
     assert(api.vread_each == NULL);
     assert(api.get_object_id == NULL && api.fget_object_id == NULL && api.get_object_idv == NULL);
 

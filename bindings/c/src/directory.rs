@@ -1,7 +1,6 @@
 //! Optional retained child cursors for application-owned directory frontiers.
 use super::listing::{
-    deliver_listing, plan_directories, retain_listing_entry, ListingBudget, ListingName,
-    ListingNames,
+    deliver_listing, plan_directories, retain_listing_entry, ListingBudget, ListingNames,
 };
 use super::*;
 use std::collections::{HashSet, VecDeque};
@@ -23,7 +22,7 @@ pub struct vfsi_dir_cursor {
 pub const VFSI_LIST_IDENTITIES: u32 = 1;
 /// Transfer child directory seeds for later descent.
 pub const VFSI_LIST_CHILDREN: u32 = 2;
-pub type vfsi_vlist_cb = Option<
+pub type vfsi_vvisit_cb = Option<
     unsafe extern "C" fn(
         usize,
         *const c_char,
@@ -50,11 +49,110 @@ pub unsafe extern "C" fn vfsi_dir_cursor_free(cursor: *mut vfsi_dir_cursor) {
     })
 }
 
-struct Row {
-    index: usize,
-    name: ListingName,
-    attrs: vfsi_attrs,
-    child: Option<Box<vfsi_dir_cursor>>,
+/// One row borrowed from a complete listing. Name and optional identity
+/// expire when the listing is freed. Transfer a child by clearing its slot.
+#[repr(C)]
+pub struct vfsi_entry {
+    pub name: *const c_char,
+    pub name_len: usize,
+    pub attrs: vfsi_attrs,
+    pub identity: *const vfsi_object_id,
+    pub cursor: *mut vfsi_dir_cursor,
+}
+
+/// Opaque backing storage for one directory.
+#[derive(Default)]
+pub struct vfsi_listing_storage {
+    entries: Vec<vfsi_entry>,
+    names: ListingNames,
+    ids: Vec<vfsi_object_id>,
+    path_bytes: usize,
+}
+impl Drop for vfsi_listing_storage {
+    fn drop(&mut self) {
+        for row in &self.entries {
+            if !row.cursor.is_null() {
+                // SAFETY: each cursor originated from Box::into_raw and remains
+                // uniquely owned by this row until its pointer is taken.
+                drop(unsafe { Box::from_raw(row.cursor) });
+            }
+        }
+    }
+}
+
+/// Independently owned shallow listing. Do not copy or mutate except to
+/// take a cursor. A successful empty listing also owns storage.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct vfsi_listing {
+    pub entries: *mut vfsi_entry,
+    pub count: usize,
+    pub path_bytes: usize,
+    pub storage: *mut vfsi_listing_storage,
+}
+
+/// Release the listing and all untaken cursors. Clears the supplied slot.
+///
+/// # Safety
+/// Supply null, a zeroed slot or an exclusively owned output of vfsi_vlist.
+#[no_mangle]
+pub unsafe extern "C" fn vfsi_listing_free(list: *mut vfsi_listing) {
+    ffi_guard!((), {
+        // SAFETY: the caller provides an exclusive live slot or null.
+        if let Some(list) = unsafe { list.as_mut() } {
+            let storage = std::mem::take(list).storage;
+            if !storage.is_null() {
+                // SAFETY: the slot was the unique owner of this boxed directory.
+                drop(unsafe { Box::from_raw(storage) });
+            }
+        }
+    })
+}
+
+/// List up to VFSI_DIRECTORY_COHORT_MAX directories in input order. Results
+/// are all-or-nothing and independently releasable with vfsi_listing_free.
+/// Supply an array of null seeds for fresh operands. Seed ownership, flags
+/// and aggregate limits match vfsi_vvisit. A zero count accepts null arrays.
+/// path_bytes sums original directory and entry names including separators.
+///
+/// # Safety
+/// Supply a live fs, readable options, count NUL-terminated paths and disjoint
+/// writable arrays of count cursor and output slots. Each non-null cursor must
+/// belong to this fs and operand. Release previous results before reusing slots.
+#[no_mangle]
+pub unsafe extern "C" fn vfsi_vlist(
+    fs: *mut vfsi_fs,
+    dirs: *const *const c_char,
+    cursors: *mut *mut vfsi_dir_cursor,
+    count: usize,
+    options: *const vfsi_listing_options,
+    flags: u32,
+    out: *mut vfsi_listing,
+) -> c_int {
+    ffi_guard!(libc::EIO, {
+        if count > VFSI_DIRECTORY_COHORT_MAX as usize || (count != 0 && out.is_null()) {
+            return libc::EINVAL;
+        }
+        if count == 0 {
+            return 0;
+        }
+        // SAFETY: validated non-null, count bounded by the cohort limit.
+        let output = unsafe { initialized_output_slice(out, count, |_| vfsi_listing::default()) };
+        if flags & !(VFSI_LIST_CHILDREN | VFSI_LIST_IDENTITIES) != 0 {
+            return libc::EINVAL;
+        }
+        // SAFETY: the caller grants valid inputs for this synchronous listing.
+        unsafe {
+            cursor_snapshot(flags, fs, dirs, cursors, count, options, |_, groups| {
+                for (slot, mut group) in output.iter_mut().zip(groups) {
+                    slot.entries = group.entries.as_mut_ptr();
+                    slot.path_bytes = group.path_bytes;
+                    slot.count = group.entries.len();
+                    slot.storage = Box::into_raw(Box::new(group));
+                }
+            })
+        }
+    })
 }
 
 /// Complete bounded shallow listings for an application-owned frontier.
@@ -73,7 +171,8 @@ struct Row {
 /// Every non-null child passed to the callback transfers ownership to it,
 /// including when it returns false. Retain admitted directories for later
 /// descent; free excluded/unused children. Undelivered children are freed by
-/// this function. The callback runs outside backend locks. False stops the
+/// this function. The callback runs outside backend locks.
+/// For cursor listings, rows are grouped in operand order. False stops the
 /// entire cohort successfully, with stopped status even for empty directories.
 /// Pass null cursors for path-only listings (duplicates count towards quotas).
 /// Supply a writable array of at most VFSI_DIRECTORY_COHORT_MAX slots to use
@@ -87,14 +186,14 @@ struct Row {
 /// cursor slots. Do not mutate arrays or release fs during callbacks. Borrowed
 /// paths, names, attributes and identities expire on callback return.
 #[no_mangle]
-pub unsafe extern "C" fn vfsi_vlist(
+pub unsafe extern "C" fn vfsi_vvisit(
     fs: *mut vfsi_fs,
     dirs: *const *const c_char,
     cursors: *mut *mut vfsi_dir_cursor,
     count: usize,
     options: *const vfsi_listing_options,
     flags: u32,
-    cb: vfsi_vlist_cb,
+    cb: vfsi_vvisit_cb,
     userdata: *mut c_void,
     results: *mut vfsi_listing_result,
 ) -> c_int {
@@ -127,6 +226,13 @@ pub unsafe extern "C" fn vfsi_vlist(
                 results,
             );
         }
+        if count > VFSI_DIRECTORY_COHORT_MAX as usize || (count != 0 && results.is_null()) {
+            return libc::EINVAL;
+        }
+        if count == 0 {
+            return 0;
+        }
+        let results = initialized_output_slice(results, count, |_| vfsi_listing_result::default());
         cursor_snapshot(
             flags,
             fs,
@@ -134,23 +240,32 @@ pub unsafe extern "C" fn vfsi_vlist(
             cursors,
             count,
             options,
-            |index, dir, name, attrs, id, child| {
-                cb(
-                    index,
-                    dir,
-                    name,
-                    attrs,
-                    id.map_or(std::ptr::null(), |id| id),
-                    child,
-                    userdata,
-                )
+            |dirs, mut groups| {
+                deliver_listing(
+                    results,
+                    groups
+                        .iter_mut()
+                        .enumerate()
+                        .flat_map(|(i, group)| group.entries.iter_mut().map(move |row| (i, row))),
+                    |i, row| {
+                        let child = std::mem::replace(&mut row.cursor, std::ptr::null_mut());
+                        cb(
+                            i,
+                            dirs[i].as_ptr(),
+                            row.name,
+                            &row.attrs,
+                            row.identity,
+                            child,
+                            userdata,
+                        )
+                    },
+                );
             },
-            results,
         )
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Mirrors the public vlist inputs.
+#[allow(clippy::too_many_arguments)] // Mirrors the public vvisit inputs.
 unsafe fn cursor_snapshot(
     flags: u32,
     fs: *mut vfsi_fs,
@@ -158,15 +273,7 @@ unsafe fn cursor_snapshot(
     cursors: *mut *mut vfsi_dir_cursor,
     count: usize,
     options: *const vfsi_listing_options,
-    mut cb: impl FnMut(
-        usize,
-        *const c_char,
-        *const c_char,
-        &vfsi_attrs,
-        Option<&vfsi_object_id>,
-        *mut vfsi_dir_cursor,
-    ) -> bool,
-    results: *mut vfsi_listing_result,
+    deliver: impl FnOnce(&[&CStr], Vec<vfsi_listing_storage>),
 ) -> c_int {
     ffi_guard!(libc::EIO, {
         // SAFETY: non-null pointers satisfy the documented C pointer contract.
@@ -177,16 +284,9 @@ unsafe fn cursor_snapshot(
         if count == 0 {
             return 0;
         }
-        if count > VFSI_DIRECTORY_COHORT_MAX as usize
-            || dirs.is_null()
-            || cursors.is_null()
-            || results.is_null()
-        {
+        if count > VFSI_DIRECTORY_COHORT_MAX as usize || dirs.is_null() || cursors.is_null() {
             return libc::EINVAL;
         }
-        // SAFETY: the caller provides count exclusive, aligned output slots.
-        let results =
-            unsafe { initialized_output_slice(results, count, |_| vfsi_listing_result::default()) };
         let Some(fields) = AttrMask::from_bits(options.attributes) else {
             return libc::EINVAL;
         };
@@ -238,16 +338,13 @@ unsafe fn cursor_snapshot(
             };
             pending.push_back((index, state, policy));
         }
-        // Ordinary cursor users retain the compact Row layout; allocate IDs
-        // separately only when the caller requested scoped identities.
-        let mut identities = (flags & VFSI_LIST_IDENTITIES != 0).then(Vec::new);
-        let mut names = ListingNames::default();
-        let snapshot = (|| -> IoResult<Vec<Row>> {
+        let snapshot = (|| -> IoResult<Vec<vfsi_listing_storage>> {
             let mut backend = lock_or_io(&fs.fs)?;
             let width = backend
                 .directory_page_batch_size()
                 .clamp(1, VFSI_DIRECTORY_COHORT_MAX as usize);
-            let mut rows = Vec::new();
+            let mut groups: Vec<vfsi_listing_storage> =
+                (0..count).map(|_| Default::default()).collect();
             let mut budget = ListingBudget::new(options);
             let mut indices = Vec::with_capacity(width.min(count));
             let mut refs = Vec::with_capacity(width.min(count));
@@ -290,9 +387,26 @@ unsafe fn cursor_snapshot(
                             ));
                         }
                         budget.charge(Some(path), 1)?;
-                        let (projected, name) = retain_listing_entry(&attrs, required, &mut names)?;
-                        if let Some(ids) = &mut identities {
-                            ids.push(vfsi_object_id::from_attrs(fs.namespace_id, &attrs)?);
+                        let group = &mut groups[index];
+                        let (projected, name) =
+                            retain_listing_entry(&attrs, required, &mut group.names)?;
+                        let name_len = path
+                            .file_name()
+                            .ok_or(std::io::ErrorKind::InvalidData)?
+                            .len();
+                        let parent = plan.originals[index].to_bytes();
+                        group.path_bytes = group
+                            .path_bytes
+                            .checked_add(
+                                parent.len()
+                                    + usize::from(!parent.is_empty() && !parent.ends_with(b"/"))
+                                    + name_len,
+                            )
+                            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+                        if flags & VFSI_LIST_IDENTITIES != 0 {
+                            group
+                                .ids
+                                .push(vfsi_object_id::from_attrs(fs.namespace_id, &attrs)?);
                         }
                         let child = (flags & VFSI_LIST_CHILDREN != 0
                             && attrs.ftype == vfsi_sync::VfType::Directory)
@@ -303,11 +417,12 @@ unsafe fn cursor_snapshot(
                                     state: child,
                                 })
                             });
-                        rows.push(Row {
-                            index,
-                            name,
+                        group.entries.push(vfsi_entry {
+                            name: group.names.as_ptr(name),
+                            name_len,
                             attrs: projected,
-                            child,
+                            cursor: child.map_or(std::ptr::null_mut(), Box::into_raw),
+                            identity: std::ptr::null(),
                         });
                     }
                     if let Some(next) = next {
@@ -315,31 +430,17 @@ unsafe fn cursor_snapshot(
                     }
                 }
             }
-            Ok(rows)
+            for group in &mut groups {
+                for (entry, id) in group.entries.iter_mut().zip(&group.ids) {
+                    entry.identity = id;
+                }
+            }
+            Ok(groups)
         })();
-        let rows = match snapshot {
-            Ok(rows) => rows,
+        match snapshot {
+            Ok(groups) => deliver(&plan.originals, groups),
             Err(error) => return vf_code(&error),
-        };
-        deliver_listing(
-            results,
-            rows.into_iter()
-                .enumerate()
-                .map(|(offset, row)| (row.index, (offset, row))),
-            |index, (offset, row)| {
-                let child = row.child.map_or(std::ptr::null_mut(), Box::into_raw);
-                // Callback inputs live for this invocation; child ownership
-                // transfers unconditionally, including when the callback stops.
-                cb(
-                    index,
-                    plan.originals[index].as_ptr(),
-                    names.as_ptr(row.name),
-                    &row.attrs,
-                    identities.as_ref().map(|ids| &ids[offset]),
-                    child,
-                )
-            },
-        );
+        }
         0
     })
 }
@@ -427,6 +528,89 @@ mod tests {
             PathBuf::from("/"),
         )
     }
+    #[test]
+    fn owned_directories_keep_names_and_ids_until_individual_release() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("empty")).unwrap();
+        std::fs::create_dir(root.path().join("full")).unwrap();
+        for i in 0..300 {
+            std::fs::create_dir(root.path().join(format!("full/subdir-{i:04}"))).unwrap();
+        }
+        let fs = local(root.path());
+        let dirs = [c"/mount/empty".as_ptr(), c"/mount/full".as_ptr()];
+        let mut seeds = [std::ptr::null_mut(); 2];
+        let mut out = [vfsi_listing::default(); 2];
+        let paths = [
+            CString::new("/mount/full").unwrap(),
+            CString::new("/mount/full").unwrap(),
+        ];
+        let mut visited = Rows::default();
+        visited.fs = fs;
+        let (rc, _) = run(
+            fs,
+            &paths,
+            &mut seeds,
+            options(600, usize::MAX),
+            &mut visited,
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(visited.names.len(), 600);
+        assert!(visited
+            .names
+            .iter()
+            .enumerate()
+            .all(|(i, (index, _))| *index == i / 300));
+        drop(visited);
+        let flags = VFSI_LIST_CHILDREN | VFSI_LIST_IDENTITIES;
+        // SAFETY: Both arrays contain two slots and all borrowed rows stay
+        // within their listing lifetime. One child is moved out before free.
+        unsafe {
+            assert_eq!(
+                vfsi_vlist(
+                    fs,
+                    dirs.as_ptr(),
+                    seeds.as_mut_ptr(),
+                    2,
+                    &options(299, usize::MAX),
+                    flags,
+                    out.as_mut_ptr()
+                ),
+                libc::EFBIG
+            );
+            assert!(out.iter().all(|s| s.storage.is_null()));
+            assert_eq!(
+                vfsi_vlist(
+                    fs,
+                    dirs.as_ptr(),
+                    seeds.as_mut_ptr(),
+                    2,
+                    &options(300, usize::MAX),
+                    flags,
+                    out.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(out[0].count, 0);
+            assert!(!out[0].storage.is_null());
+            vfsi_listing_free(&mut out[0]);
+            assert_eq!(out[1].count, 300);
+            assert_eq!(out[1].path_bytes, 300 * b"/mount/full/subdir-0000".len());
+            let rows = std::slice::from_raw_parts_mut(out[1].entries, 300);
+            for row in rows.iter() {
+                let name = CStr::from_ptr(row.name).to_bytes();
+                assert_eq!(name.len(), row.name_len);
+                assert!(name.starts_with(b"subdir-"));
+                assert_eq!((*row.identity).fileid, row.attrs.fileid);
+            }
+            let cursor = std::mem::replace(&mut rows[0].cursor, std::ptr::null_mut());
+            assert!(!cursor.is_null());
+            vfsi_listing_free(&mut out[1]);
+            vfsi_listing_free(&mut out[1]);
+            vfsi_free(fs);
+            vfsi_dir_cursor_free(cursor);
+        }
+    }
+
     fn run(
         fs: *mut vfsi_fs,
         paths: &[CString],
@@ -456,7 +640,7 @@ mod tests {
         // SAFETY: the fixture owns the live handle, paths, cursor slots, and result storage.
         let status = unsafe {
             if identities {
-                vfsi_vlist(
+                vfsi_vvisit(
                     fs,
                     pointers.as_ptr(),
                     cursors.as_mut_ptr(),
@@ -468,7 +652,7 @@ mod tests {
                     results.as_mut_ptr(),
                 )
             } else {
-                vfsi_vlist(
+                vfsi_vvisit(
                     fs,
                     pointers.as_ptr(),
                     cursors.as_mut_ptr(),
@@ -561,7 +745,7 @@ mod tests {
             rows.fs = fs;
             // SAFETY: both directory operands and the output slots are live.
             let rc = unsafe {
-                vfsi_vlist(
+                vfsi_vvisit(
                     fs,
                     pointers.as_ptr(),
                     std::ptr::null_mut(),
@@ -588,7 +772,7 @@ mod tests {
             let mut old_results = [vfsi_listing_result::default(); 2];
             // SAFETY: the fixture owns the handle, inputs, callback data and two output slots.
             let old_status = unsafe {
-                vfsi_vlist(
+                vfsi_vvisit(
                     fs,
                     pointers.as_ptr(),
                     std::ptr::null_mut(),

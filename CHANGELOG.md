@@ -12,7 +12,8 @@ This project follows [Semantic Versioning](https://semver.org/) for the
   `vfsi_nfs_open_mount_export(host, "/", mount, out)`. Use the ABI version
   and required function pointers in place of SDK feature macros.
   Replace `vfsi_dummy_open` and `vfsi_dummy_open_mount` with `vfsi_local_open`
-  and `vfsi_local_open_mount`. Use `vfsi_vlist` for shallow vector listings,
+  and `vfsi_local_open_mount`. Use `vfsi_vlist` for owned shallow listings
+  and `vfsi_vvisit` for callbacks,
   selecting child cursors and object identities independently.
 
 - Opt into Rust read-ahead, header, byte-range, snapshot, block and listing
