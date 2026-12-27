@@ -372,6 +372,21 @@ pub struct WalkOptions {
     max_open: Option<NonZeroUsize>,
 }
 impl WalkOptions {
+    /// Walk an arbitrarily large tree with a bounded pending frontier.
+    ///
+    /// Use the client's directory entry and path-byte limits for pending
+    /// entries instead of cumulative totals. Depth limits still apply.
+    /// This selects buffered walking, like [`Self::with_peak_budget`].
+    pub const fn bounded_tree(limits: ResourceLimits) -> Self {
+        Self::tree()
+            .with_total_budget(WalkBudget::new())
+            .with_peak_budget(
+                WalkBudget::new()
+                    .with_max_entries(limits.max_directory_entries())
+                    .with_max_path_bytes(limits.max_directory_path_bytes()),
+            )
+    }
+
     /// Walk descendants using client budgets. The default presentation
     /// emits entries in backend order without buffering for sorting.
     pub const fn tree() -> Self {
@@ -574,6 +589,23 @@ impl From<ListDirOptions> for WalkOptions {
 #[cfg(test)]
 mod option_layout_tests {
     use super::*;
+    #[test]
+    fn bounded_tree_only_charges_pending_entries() {
+        let limits = ResourceLimits::default()
+            .with_max_directory_entries(3)
+            .with_max_directory_path_bytes(71);
+        assert_eq!(
+            WalkOptions::bounded_tree(limits),
+            WalkOptions::tree()
+                .with_total_budget(WalkBudget::new())
+                .with_peak_budget(
+                    WalkBudget::new()
+                        .with_max_entries(3)
+                        .with_max_path_bytes(71)
+                )
+        );
+    }
+
     #[allow(dead_code)]
     struct PreviousLayout {
         recursive: bool,
