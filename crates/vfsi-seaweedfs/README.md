@@ -511,3 +511,12 @@ The pinned [filer schema](proto/filer.proto) comes from
 [weed/pb/filer.proto](https://github.com/seaweedfs/seaweedfs/blob/8eb6bf603492d81c787660841faf3802811eb7c5/weed/pb/filer.proto)
 under the [upstream Apache license](proto/LICENSE). The build generates
 only client bindings and uses a bundled protoc.
+
+### Batched ranges
+
+Positioned reads can share a request with overlapping successors on the same
+open file. The optimization covers windows of at most 64 KiB in one data
+chunk, honors the configured per-read cap and leaves cached windows separate.
+Each logical read retains its own bytes and EOF flag. Relative reads on one
+descriptor advance in order, while other handles can make progress in parallel.
+Mixed batches admit small requests alongside bulk reads under one concurrency cap.

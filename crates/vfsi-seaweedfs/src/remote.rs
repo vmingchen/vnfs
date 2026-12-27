@@ -1174,6 +1174,70 @@ impl Remote {
         .await
         .map_err(|_| ErrorKind::TimedOut)?
     }
+    // Merge consecutive overlapping ranges only on the same pinned entry,
+    // wholly within a single data chunk. Never combine unrelated failure
+    // domains, EOF probes, manifest reads or cache window keys.
+    pub(super) async fn read_windows(
+        &self,
+        windows: Vec<(Object, u64, usize)>,
+    ) -> Vec<IoResult<Vec<u8>>> {
+        if let [(obj, at, len)] = windows.as_slice() {
+            return vec![self.read(obj, *at, *len).await];
+        }
+        if self.cache.is_some() {
+            return self.read_many(windows.into_iter().map(Ok).collect()).await;
+        }
+        let limit = self.policy.max_bytes.min(64 << 10);
+        let mut groups: Vec<(Object, u64, usize)> = Vec::with_capacity(windows.len());
+        let mut logical = Vec::with_capacity(windows.len());
+        for (obj, at, len) in windows {
+            let index = groups.len();
+            if let Some((previous, start, total)) = groups.last_mut()
+                && Arc::ptr_eq(&previous.entry, &obj.entry)
+                && let [chunk] = obj.entry.chunks.as_slice()
+                && !chunk.is_chunk_manifest
+                && chunk.offset == 0
+                && !obj.entry.is_directory
+                && at >= *start
+                && at - *start < *total as u64
+                && len != 0
+                && let Some(end) = at.checked_add(len as u64)
+                && end <= chunk.size.min(size(&obj.entry))
+                && end - *start <= limit as u64
+                && *total <= limit
+                && *total as u64 <= chunk.size.min(size(&obj.entry)).saturating_sub(*start)
+            {
+                *total = (*total).max((end - *start) as usize);
+                logical.push((index - 1, (at - *start) as usize, len));
+            } else {
+                logical.push((groups.len(), 0, len));
+                groups.push((obj, at, len));
+            }
+        }
+        let data = self.read_many(groups.into_iter().map(Ok).collect()).await;
+        if logical.len() == data.len() {
+            return data;
+        }
+        let mut results = Vec::with_capacity(logical.len());
+        for (value, parts) in data.into_iter().zip(logical.chunk_by(|a, b| a.0 == b.0)) {
+            if parts.len() == 1 {
+                results.push(value);
+                continue;
+            }
+            match value {
+                Err(error) => {
+                    results.extend(vfsi_core::internal::errors::fanout(error, parts.len()).map(Err))
+                }
+                Ok(data) => results.extend(parts.iter().map(|&(_, off, len)| {
+                    data.get(off..off + len)
+                        .map(|p| p.to_vec())
+                        .ok_or_else(|| ErrorKind::UnexpectedEof.into())
+                })),
+            }
+        }
+        results
+    }
+
     pub async fn read_many(
         &self,
         jobs: Vec<IoResult<(Object, u64, usize)>>,
@@ -1235,7 +1299,24 @@ impl Remote {
         let pool = if use_workers { DATA.get() } else { None };
         // Keep the transport busy even when an early request is slow.
         let mut results: Vec<_> = (0..jobs.len()).map(|_| None).collect();
-        let mut pending = stream::iter(jobs.into_iter().enumerate())
+        // When a large prefix would occupy every slot, interleave small
+        // requests before dispatch without widening the shared transfer cap.
+        let indexed = jobs.into_iter().enumerate();
+        let scheduled = if large && indexed.len() > width {
+            let mut indexed = indexed.collect::<Vec<_>>();
+            let mut next = 0;
+            for i in 0..indexed.len() {
+                if indexed[i].1.as_ref().is_ok_and(|(_, _, len)| *len <= 8192) {
+                    let target = next.min(i);
+                    indexed.swap(target, i);
+                    next = target + 2;
+                }
+            }
+            futures_util::future::Either::Left(stream::iter(indexed))
+        } else {
+            futures_util::future::Either::Right(stream::iter(indexed))
+        };
+        let mut pending = scheduled
             .map(|(i, job)| async move {
                 let result = match (pool, job) {
                     (_, Err(e)) => Err(e),

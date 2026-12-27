@@ -503,77 +503,70 @@ impl SeaweedFs {
 
     fn read_ranges(&mut self, reads: &[ReadOp]) -> EachResult<ReadOutput> {
         let objects = self.objects(Use::Read, reads.iter().map(|r| &r.file))?;
-        // Only cursor-relative reads depend on earlier successful results.
-        if reads.len() > 1 && reads.iter().all(|r| matches!(r.offset, VfOffset::At(_))) {
-            let mut ends = Vec::with_capacity(reads.len());
-            let jobs = reads
-                .iter()
-                .zip(objects)
-                .map(|(r, obj)| {
-                    ends.push(obj.as_ref().map_or(0, |o| size(&o.entry)));
-                    if r.file
-                        .fd()
-                        .and_then(|fd| self.handles.get(&fd))
-                        .is_some_and(|h| h.flags & libc::O_ACCMODE == libc::O_WRONLY)
-                    {
+        // Positioned reads never move a cursor. The nth relative read on one
+        // descriptor waits only for the earlier relative reads on that handle.
+        let mut waves = Vec::new();
+        let mut depth = HashMap::new();
+        for (i, (r, obj)) in reads.iter().zip(objects).enumerate() {
+            let wave = match (r.offset, r.file.fd()) {
+                (VfOffset::Cur, Some(fd)) => {
+                    let n = depth.entry(fd).or_insert(0usize);
+                    *n += 1;
+                    *n - 1
+                }
+                _ => 0,
+            };
+            if wave == waves.len() {
+                waves.push(Vec::new());
+            }
+            waves[wave].push((i, obj));
+        }
+        let mut out: Vec<_> = (0..reads.len()).map(|_| None).collect();
+        for wave in waves {
+            let mut slots = Vec::with_capacity(wave.len());
+            let mut jobs = Vec::with_capacity(wave.len());
+            for (i, obj) in wave {
+                let r = &reads[i];
+                let handle = r.file.fd().and_then(|fd| self.handles.get(&fd));
+                let job = obj.and_then(|obj| {
+                    if handle.is_some_and(|h| h.flags & libc::O_ACCMODE == libc::O_WRONLY) {
                         return Err(invalid_fd());
                     }
-                    Ok((obj?, offset(r.offset, None, 0)?, r.length))
-                })
-                .collect();
+                    let end = size(&obj.entry);
+                    let at = offset(r.offset, handle.map(|h| h.offset), end)?;
+                    slots.push((i, at, end));
+                    Ok((obj, at, r.length))
+                });
+                match job {
+                    Ok(job) => jobs.push(job),
+                    Err(e) => out[i] = Some(Err(failed(e))),
+                }
+            }
+            if jobs.is_empty() {
+                continue;
+            }
             let results = self
                 .driver
-                .run(async { Ok(self.remote.read_many(jobs).await) })?;
-            return Ok(reads
-                .iter()
-                .zip(ends)
-                .zip(results)
-                .map(|((r, end), data)| {
-                    let data = data.map_err(failed)?;
-                    let at = offset(r.offset, None, 0).map_err(failed)?;
-                    Ok(ReadOutput {
+                .run(async { Ok(self.remote.read_windows(jobs).await) })?;
+            for ((i, at, end), data) in slots.into_iter().zip(results) {
+                let r = &reads[i];
+                out[i] = Some(data.map_err(failed).map(|data| {
+                    let next = at + data.len() as u64;
+                    if r.offset == VfOffset::Cur
+                        && let Some(h) = r.file.fd().and_then(|fd| self.handles.get_mut(&fd))
+                    {
+                        h.offset = next;
+                    }
+                    ReadOutput {
                         file: r.file.clone(),
                         offset: at,
-                        eof: r.length != 0 && at + data.len() as u64 >= end,
+                        eof: r.length != 0 && next >= end,
                         data,
-                    })
-                })
-                .collect());
+                    }
+                }));
+            }
         }
-        let mut out = Vec::with_capacity(reads.len());
-        for (r, obj) in reads.iter().zip(objects) {
-            let one = || -> IoResult<ReadOutput> {
-                let obj = obj?;
-                let handle = r
-                    .file
-                    .fd()
-                    .map(|fd| self.handles.get_mut(&fd).ok_or_else(invalid_fd))
-                    .transpose()?;
-                if handle
-                    .as_ref()
-                    .is_some_and(|h| h.flags & libc::O_ACCMODE == libc::O_WRONLY)
-                {
-                    return Err(invalid_fd());
-                }
-                let end = size(&obj.entry);
-                let at = offset(r.offset, handle.as_ref().map(|h| h.offset), end)?;
-                let data = self.driver.run(self.remote.read(&obj, at, r.length))?;
-                let next = at + data.len() as u64;
-                if let Some(h) = handle
-                    && r.offset == VfOffset::Cur
-                {
-                    h.offset = next
-                }
-                Ok(ReadOutput {
-                    file: r.file.clone(),
-                    offset: at,
-                    data,
-                    eof: r.length != 0 && next >= end,
-                })
-            };
-            out.push(one().map_err(failed))
-        }
-        Ok(out)
+        Ok(out.into_iter().map(Option::unwrap).collect())
     }
     fn read_files(
         &mut self,

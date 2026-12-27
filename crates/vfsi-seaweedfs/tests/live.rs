@@ -1140,3 +1140,93 @@ fn vector_pages_preserve_errors_duplicate_roots_and_continuations() -> Result {
     fs.remove_tree(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn overlapping_windows_and_relative_reads_keep_logical_order() -> Result {
+    use vfsi_sync::{
+        ReadOp, VfOffset, VfPathBase,
+        backend::{HandleBackend, VectorBackend},
+    };
+    let (admin, root) = fixture("windows");
+    admin.write(format!("{root}/data"), b"abcdefgh")?;
+    let metrics = vfsi_seaweedfs::Metrics::default();
+    let mut fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .metrics(metrics.clone())
+        .read_only()
+        .root(&root)
+        .connect()?
+        .into_inner()
+        .ok()
+        .unwrap();
+    let a = fs.open_path_impl(
+        VfPathBase::Abs,
+        std::path::Path::new("/data"),
+        libc::O_RDONLY,
+        0,
+    )?;
+    let b = fs.open_path_impl(
+        VfPathBase::Abs,
+        std::path::Path::new("/data"),
+        libc::O_RDONLY,
+        0,
+    )?;
+    let requests = [
+        ReadOp::at(a.clone(), 1, 4),
+        ReadOp::at(a.clone(), 1, 4),
+        ReadOp::at(a.clone(), 3, 1),
+        ReadOp::at(a.clone(), 4, 4),
+        ReadOp::new(a.clone(), VfOffset::Cur, 2),
+        ReadOp::new(a.clone(), VfOffset::Cur, 3),
+        ReadOp::new(b.clone(), VfOffset::Cur, 1),
+        ReadOp::new(a.clone(), VfOffset::Cur, 20),
+        ReadOp::new(a.clone(), VfOffset::Cur, 1),
+    ];
+    let result = fs.vread_impl(&requests)?;
+    let expected = ["bcde", "bcde", "d", "efgh", "ab", "cde", "a", "fgh", ""];
+    assert_eq!(result.len(), expected.len());
+    for (i, (row, text)) in result.into_iter().zip(expected).enumerate() {
+        let row = row.unwrap();
+        assert_eq!(row.data, text.as_bytes());
+        assert_eq!(row.eof, matches!(i, 3 | 7 | 8));
+    }
+    assert!(metrics.volume_gets() <= 5);
+    fs.close_impl(&a)?;
+    fs.close_impl(&b)?;
+    admin.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn interleaved_bulk_and_small_batches_scatter_around_over_limit_slots() -> Result {
+    use vfsi_seaweedfs::ReadPolicy;
+    let (admin, root) = fixture("mixed-limit");
+    let sizes = [150000, 160000, 210000, 3, 6, 9];
+    let paths: Vec<_> = (0..sizes.len()).map(|i| format!("{root}/{i}")).collect();
+    let bytes: Vec<_> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| vec![i as u8; *n])
+        .collect();
+    admin.vwrite(&paths.iter().zip(&bytes).collect::<Vec<_>>())?;
+    let reader = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .read_only()
+        .read_policy(ReadPolicy {
+            concurrency: 2,
+            max_bytes: 200000,
+            ..Default::default()
+        })
+        .connect()?;
+    let result = reader.vread_each(&paths)?;
+    assert_eq!(result.len(), sizes.len());
+    for (i, row) in result.into_iter().enumerate() {
+        if i == 2 {
+            assert_eq!(row.unwrap_err().cause().kind(), ErrorKind::FileTooLarge);
+        } else {
+            assert_eq!(row.unwrap(), bytes[i]);
+        }
+    }
+    admin.remove_tree(root)?;
+    Ok(())
+}
