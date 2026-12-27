@@ -825,6 +825,18 @@ fn full_mask() -> AttrMask {
         .union(AttrMask::CHANGE)
 }
 
+fn stat_many_result(
+    py: Python<'_>,
+    attrs: Vec<Option<VfAttrs>>,
+    errors: ErrorMap,
+) -> PyResult<StatManyResult> {
+    let results = attrs
+        .into_iter()
+        .map(|item| item.map(|a| attrs_to_dict(py, &a)).transpose())
+        .collect::<PyResult<_>>()?;
+    Ok((results, errors))
+}
+
 fn attrs_to_dict(py: Python<'_>, a: &VfAttrs) -> PyResult<Py<PyDict>> {
     let d = PyDict::new(py);
     let r = a.returned;
@@ -2791,14 +2803,7 @@ impl NfsClient {
         let (attrs, errors) = self.with_fs(py, move |fs| {
             attrs_many_impl(fs, &paths, full_mask(), true).map_err(|e| to_py_indexed(e, None))
         })?;
-        let mut out = Vec::with_capacity(attrs.len());
-        for a in attrs {
-            out.push(match a {
-                Some(a) => Some(attrs_to_dict(py, &a)?),
-                None => None,
-            });
-        }
-        Ok((out, errors))
+        stat_many_result(py, attrs, errors)
     }
 
     /// lstat many paths in batches (used by `exists`/`exists_many`).
@@ -2807,14 +2812,7 @@ impl NfsClient {
             let follow = !fs.capabilities().contains(Capabilities::LSTAT);
             attrs_many_impl(fs, &paths, full_mask(), follow).map_err(|e| to_py_indexed(e, None))
         })?;
-        let mut out = Vec::with_capacity(attrs.len());
-        for a in attrs {
-            out.push(match a {
-                Some(a) => Some(attrs_to_dict(py, &a)?),
-                None => None,
-            });
-        }
-        Ok((out, errors))
+        stat_many_result(py, attrs, errors)
     }
 
     /// Whether each path exists (lstat semantics: a dangling symlink exists).

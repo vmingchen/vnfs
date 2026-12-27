@@ -66,9 +66,6 @@ impl<F: VectorBackend> FsClient<F> {
                 }
             }
         }
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
         let outcomes = if reads.is_empty() {
             Ok(Vec::new())
         } else {
@@ -127,7 +124,8 @@ impl<F: VectorBackend> FsClient<F> {
         let mut reads = Vec::with_capacity(requests.len());
         let mut paths = Vec::with_capacity(requests.len());
         let mut rejected = Vec::new();
-        for (index, request) in requests.iter().enumerate() {
+        let mut buffers = Vec::with_capacity(requests.len());
+        for (index, request) in requests.iter_mut().enumerate() {
             requested = requested
                 .checked_add(request.buffer.len())
                 .filter(|bytes| *bytes <= max_bytes)
@@ -145,6 +143,7 @@ impl<F: VectorBackend> FsClient<F> {
                 Ok(raw) => {
                     reads.push(ReadOp::new(raw, request.offset, request.buffer.len()));
                     paths.push(request.file.path());
+                    buffers.push(&mut *request.buffer);
                 }
                 Err(error) => {
                     rejected.push((
@@ -155,29 +154,19 @@ impl<F: VectorBackend> FsClient<F> {
                 }
             }
         }
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
         let outcomes = if reads.is_empty() {
             Ok(Vec::new())
         } else {
-            let outcomes = {
-                let mut skipped = rejected.iter().peekable();
-                let mut buffers = Vec::with_capacity(reads.len());
-                for (index, request) in requests.iter_mut().enumerate() {
-                    if skipped.next_if(|(slot, _)| *slot == index).is_none() {
-                        buffers.push(&mut *request.buffer);
-                    }
-                }
-                self.lock()
-                    .and_then(|mut backend| backend.vread_into_impl(&reads, &mut buffers))
-            };
+            let outcomes = self
+                .lock()
+                .and_then(|mut backend| backend.vread_into_impl(&reads, &mut buffers));
             if rejected.is_empty() {
                 Ok(outcomes?)
             } else {
                 outcomes
             }
         };
+        drop(buffers);
         let results = vfsi_core::internal::vec_result_slots(outcomes, reads.len())
             .into_iter()
             .zip(&reads)

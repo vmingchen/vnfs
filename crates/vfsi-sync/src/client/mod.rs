@@ -256,11 +256,11 @@ impl<F: VectorBackend> FsClient<F> {
         }
         let flags = vfsi_core::internal::reopen_flags(options)?;
         let outcomes = self.lock()?.vopen_handles_impl(handles, flags)?;
-        self.own_open_results(
+        Ok(self.own_open_results(
             handles.len(),
             |_| (Path::new(""), options.flags()),
             outcomes,
-        )
+        ))
     }
 
     /// Acquire one independent owned handle per successful input.
@@ -272,11 +272,11 @@ impl<F: VectorBackend> FsClient<F> {
         let mut filesystem = self.lock()?;
         let outcomes = filesystem.vopen_impl(requests)?;
         drop(filesystem);
-        self.own_open_results(
+        Ok(self.own_open_results(
             requests.len(),
             |i| (requests[i].path(), requests[i].flags()),
             outcomes,
-        )
+        ))
     }
 
     fn own_open_results<'a>(
@@ -284,17 +284,20 @@ impl<F: VectorBackend> FsClient<F> {
         count: usize,
         request: impl Fn(usize) -> (&'a Path, OpenFlags),
         mut outcomes: Vec<vfsi_core::OpResult<FileOperand>>,
-    ) -> vfsi_core::EachResult<OpenFile<F>> {
+    ) -> Vec<vfsi_core::OpResult<OpenFile<F>>> {
         use vfsi_core::OpError;
-        let own = |file, index: usize| OpenFile {
-            inner: Arc::clone(&self.inner),
-            file: Some(file),
-            append: index < count && request(index).1.contains(OpenFlags::APPEND),
-            path: if index < count {
-                request(index).0.to_path_buf()
+        let own = |file, index: usize| {
+            let (path, flags) = if index < count {
+                request(index)
             } else {
-                PathBuf::new()
-            },
+                (Path::new(""), OpenFlags::empty())
+            };
+            OpenFile {
+                inner: Arc::clone(&self.inner),
+                file: Some(file),
+                append: flags.contains(OpenFlags::APPEND),
+                path: path.to_path_buf(),
+            }
         };
         if outcomes.len() != count {
             let mut seen = HashSet::new();
@@ -310,7 +313,7 @@ impl<F: VectorBackend> FsClient<F> {
             }
             // Failed closes stay owned and are queued for retry on drop.
             let _ = self.vclose_native(&mut cleanup);
-            let output = (0..count)
+            return (0..count)
                 .map(|index| {
                     Err(OpError::unknown(
                         vfsi_core::internal::errors::invalid_reply("invalid open outcome count"),
@@ -319,7 +322,6 @@ impl<F: VectorBackend> FsClient<F> {
                     .with_context("vopen", request(index).0))
                 })
                 .collect();
-            return Ok(output);
         }
         // Native allocators normally return increasing descriptor slots.
         // Avoid a hash allocation on that common path; unordered external
@@ -363,7 +365,7 @@ impl<F: VectorBackend> FsClient<F> {
                 }
             }
         }
-        let output = outcomes
+        outcomes
             .into_iter()
             .enumerate()
             .map(|(index, result)| {
@@ -385,8 +387,7 @@ impl<F: VectorBackend> FsClient<F> {
                 }
                 .map_err(|error| error.with_context("vopen", request(index).0))
             })
-            .collect();
-        Ok(output)
+            .collect()
     }
 
     /// Close one native batch, preserving cleanup ownership per outcome.

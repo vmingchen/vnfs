@@ -14,30 +14,34 @@ pub(super) mod tree;
 mod writes;
 
 fn open_each<F: Vfsi + ?Sized>(fs: &F, requests: &[OpenOp<'_>]) -> crate::EachResult<F::File> {
-    checked_open_slots(fs, fs.vopen_ops_each(requests)?, requests.len())
+    Ok(checked_open_slots(
+        fs,
+        fs.vopen_ops_each(requests)?,
+        requests.len(),
+    ))
 }
 
 fn checked_open_slots<F: Vfsi + ?Sized>(
     fs: &F,
     results: Vec<crate::OpResult<F::File>>,
     expected: usize,
-) -> crate::EachResult<F::File> {
+) -> Vec<crate::OpResult<F::File>> {
     if results.len() != expected {
         // Missing or excess replies make the mapping ambiguous. No handles can be transferred.
         let mut files: Vec<_> = results.into_iter().flatten().collect();
         if !files.is_empty() {
             let _ = fs.vclose_each(&mut files);
         }
-        return Ok((0..expected)
+        return (0..expected)
             .map(|_| {
                 Err(crate::OpError::unknown(
                     crate::internal::errors::invalid_reply("invalid open outcome count"),
                     None,
                 ))
             })
-            .collect());
+            .collect();
     }
-    Ok(crate::internal::vec_result_slots(Ok(results), expected))
+    results
 }
 
 fn collect_open_files<F: Vfsi + ?Sized>(
@@ -1309,11 +1313,11 @@ pub trait VfsiExt: Vfsi {
 
     /// Reopen regular files for reading, retaining independent outcomes.
     fn vopen_handles_each(&self, handles: &[crate::FsObjHandle]) -> crate::EachResult<Self::File> {
-        checked_open_slots(
+        Ok(checked_open_slots(
             self,
             self.vopen_handles_each_with(handles, OpenOptions::new().with_read(true))?,
             handles.len(),
-        )
+        ))
     }
 
     /// Reopen regular files for reading without resolving their original names.
