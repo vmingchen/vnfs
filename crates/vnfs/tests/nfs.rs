@@ -7096,22 +7096,23 @@ fn require_auto_nfs_route(fs: &vnfs::mounted::Auto, path: &Path) {
 #[path = "support/metadata_results.rs"]
 mod metadata_results_support;
 
-#[test]
-fn public_metadata_outcomes_nfs_preserve_siblings_and_handles() {
-    let directory = setup_dir("public-metadata-outcomes");
+fn outcome_clients() -> (Nfs, Nfs) {
     let version = if std::env::var("VNFS_TEST_MINOR").as_deref() == Ok("2") {
         vnfs::nfs::NfsVersion::V4_2
     } else {
         vnfs::nfs::NfsVersion::V4_1
     };
-    let fs = Nfs::builder(test_host())
-        .version(version)
-        .connect()
-        .unwrap();
-    let other = Nfs::builder(test_host())
-        .version(version)
-        .connect()
-        .unwrap();
+    let connect = || Nfs::builder(test_host()).version(version).connect();
+    (
+        connect().expect("connect primary NFS client"),
+        connect().expect("connect independent NFS client"),
+    )
+}
+
+#[test]
+fn public_metadata_outcomes_nfs_preserve_siblings_and_handles() {
+    let directory = setup_dir("public-metadata-outcomes");
+    let (fs, other) = outcome_clients();
     metadata_results_support::check(&fs, &other, &directory);
     fs.remove_tree(directory).unwrap();
 }
@@ -7411,19 +7412,7 @@ mod read_results_support;
 #[test]
 fn public_mixed_read_outcomes_nfs_preserve_each_input() {
     let directory = setup_dir("public-read-outcomes");
-    let version = if std::env::var("VNFS_TEST_MINOR").as_deref() == Ok("2") {
-        vnfs::nfs::NfsVersion::V4_2
-    } else {
-        vnfs::nfs::NfsVersion::V4_1
-    };
-    let fs = Nfs::builder(test_host())
-        .version(version)
-        .connect()
-        .unwrap();
-    let other = Nfs::builder(test_host())
-        .version(version)
-        .connect()
-        .unwrap();
+    let (fs, other) = outcome_clients();
     read_results_support::check(&fs, &other, &directory);
     fs.remove_tree(directory).unwrap();
 }
@@ -7431,19 +7420,7 @@ fn public_mixed_read_outcomes_nfs_preserve_each_input() {
 #[test]
 fn public_sync_outcomes_nfs_preserve_valid_siblings() {
     let directory = setup_dir("public-sync-outcomes");
-    let version = if std::env::var("VNFS_TEST_MINOR").as_deref() == Ok("2") {
-        vnfs::nfs::NfsVersion::V4_2
-    } else {
-        vnfs::nfs::NfsVersion::V4_1
-    };
-    let fs = Nfs::builder(test_host())
-        .version(version)
-        .connect()
-        .unwrap();
-    let other = Nfs::builder(test_host())
-        .version(version)
-        .connect()
-        .unwrap();
+    let (fs, other) = outcome_clients();
     vfsi_sync::test_support::public_sync_outcomes(&fs, &other, &directory);
     fs.remove_tree(directory).unwrap();
 }
@@ -7451,19 +7428,7 @@ fn public_sync_outcomes_nfs_preserve_valid_siblings() {
 #[test]
 fn public_close_outcomes_nfs_preserve_valid_siblings() {
     let directory = setup_dir("public-close-outcomes");
-    let version = if std::env::var("VNFS_TEST_MINOR").as_deref() == Ok("2") {
-        vnfs::nfs::NfsVersion::V4_2
-    } else {
-        vnfs::nfs::NfsVersion::V4_1
-    };
-    let fs = Nfs::builder(test_host())
-        .version(version)
-        .connect()
-        .unwrap();
-    let other = Nfs::builder(test_host())
-        .version(version)
-        .connect()
-        .unwrap();
+    let (fs, other) = outcome_clients();
     vfsi_sync::test_support::public_close_outcomes(&fs, &other, &directory);
     fs.remove_tree(directory).unwrap();
 }
@@ -7474,19 +7439,7 @@ mod write_results_support;
 #[test]
 fn public_nfs_write_outcomes_preserve_each_input() {
     let directory = setup_dir("public-write-outcomes");
-    let version = if std::env::var("VNFS_TEST_MINOR").as_deref() == Ok("2") {
-        vnfs::nfs::NfsVersion::V4_2
-    } else {
-        vnfs::nfs::NfsVersion::V4_1
-    };
-    let fs = Nfs::builder(test_host())
-        .version(version)
-        .connect()
-        .unwrap();
-    let other = Nfs::builder(test_host())
-        .version(version)
-        .connect()
-        .unwrap();
+    let (fs, other) = outcome_clients();
     write_results_support::check(&fs, &other, &directory, vfsi_core::FailureState::Failed);
     fs.remove_tree(directory).unwrap();
 }

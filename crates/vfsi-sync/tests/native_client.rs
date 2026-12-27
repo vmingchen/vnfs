@@ -7807,31 +7807,41 @@ fn rename_results_preserve_siblings_validate_shape_and_dispatch_once() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+struct CountedPath<'a, F: VectorBackend> {
+    calls: &'a std::cell::Cell<usize>,
+    client: &'a FsClient<F>,
+    name: &'static str,
+}
+
+impl<F: VectorBackend + 'static> AsRef<std::path::Path> for CountedPath<'_, F> {
+    fn as_ref(&self) -> &std::path::Path {
+        self.calls.set(self.calls.get() + 1);
+        // Reenter the client to catch projections made under the backend lock.
+        self.client.capabilities().unwrap();
+        std::path::Path::new(self.name)
+    }
+}
+
+fn counted_paths<'a, F: VectorBackend>(
+    client: &'a FsClient<F>,
+    calls: &'a std::cell::Cell<usize>,
+) -> impl Fn(&'static str) -> CountedPath<'a, F> {
+    move |name| CountedPath {
+        calls,
+        client,
+        name,
+    }
+}
+
 #[test]
 fn rename_projects_each_path_once_before_backend_locking() {
     use std::cell::Cell;
     use vfsi_core::api::RenameMode;
-    struct CountedPath<'a> {
-        calls: &'a Cell<usize>,
-        client: &'a FsClient<NamespaceProbe>,
-        name: &'static str,
-    }
-    impl AsRef<std::path::Path> for CountedPath<'_> {
-        fn as_ref(&self) -> &std::path::Path {
-            self.calls.set(self.calls.get() + 1);
-            self.client.capabilities().unwrap();
-            std::path::Path::new(self.name)
-        }
-    }
     let backend = NamespaceProbe::default();
     let batches = backend.calls.clone();
     let fs = FsClient::new(backend);
     let calls = Cell::new(0);
-    let path = |name| CountedPath {
-        calls: &calls,
-        client: &fs,
-        name,
-    };
+    let path = counted_paths(&fs, &calls);
     let pairs = [
         (path("/first"), path("/one")),
         (path("/bad"), path("/two")),
@@ -7915,27 +7925,11 @@ fn copy_results_preserve_siblings_validate_shape_and_dispatch_once() {
 fn copy_projects_each_path_once_before_backend_locking() {
     use std::cell::Cell;
     use vfsi_core::api::CopyOptions;
-    struct CountedPath<'a> {
-        calls: &'a Cell<usize>,
-        client: &'a FsClient<NamespaceProbe>,
-        name: &'static str,
-    }
-    impl AsRef<std::path::Path> for CountedPath<'_> {
-        fn as_ref(&self) -> &std::path::Path {
-            self.calls.set(self.calls.get() + 1);
-            self.client.capabilities().unwrap();
-            std::path::Path::new(self.name)
-        }
-    }
     let backend = NamespaceProbe::default();
     let batches = backend.calls.clone();
     let fs = FsClient::new(backend);
     let calls = Cell::new(0);
-    let path = |name| CountedPath {
-        calls: &calls,
-        client: &fs,
-        name,
-    };
+    let path = counted_paths(&fs, &calls);
     let pairs = [
         (path("/first"), path("/one")),
         (path("/bad"), path("/two")),
@@ -8091,27 +8085,11 @@ fn removal_results_validate_shapes_and_preserve_siblings_in_one_dispatch() {
 fn removal_projects_each_path_once_before_backend_locking() {
     use std::cell::Cell;
     use vfsi_core::api::{RemoveMode, RemoveOptions};
-    struct CountedPath<'a> {
-        calls: &'a Cell<usize>,
-        client: &'a FsClient<NamespaceProbe>,
-        name: &'static str,
-    }
-    impl AsRef<std::path::Path> for CountedPath<'_> {
-        fn as_ref(&self) -> &std::path::Path {
-            self.calls.set(self.calls.get() + 1);
-            self.client.capabilities().unwrap();
-            std::path::Path::new(self.name)
-        }
-    }
     let backend = NamespaceProbe::default();
     let batches = backend.calls.clone();
     let fs = FsClient::new(backend);
     let calls = Cell::new(0);
-    let path = |name| CountedPath {
-        calls: &calls,
-        client: &fs,
-        name,
-    };
+    let path = counted_paths(&fs, &calls);
     let paths = [path("/first"), path("/bad"), path("/last")];
     let results = fs
         .vremove_each(
@@ -8223,27 +8201,11 @@ fn directory_open_results_validate_owned_resources_and_preserve_known_siblings()
 #[test]
 fn directory_open_projects_each_path_once_before_backend_locking() {
     use std::cell::Cell;
-    struct CountedPath<'a> {
-        calls: &'a Cell<usize>,
-        client: &'a FsClient<DirectoryProbe>,
-        name: &'static str,
-    }
-    impl AsRef<std::path::Path> for CountedPath<'_> {
-        fn as_ref(&self) -> &std::path::Path {
-            self.calls.set(self.calls.get() + 1);
-            self.client.capabilities().unwrap();
-            std::path::Path::new(self.name)
-        }
-    }
     let backend = DirectoryProbe::default();
     let batches = backend.opens.clone();
     let fs = FsClient::new(backend);
     let calls = Cell::new(0);
-    let path = |name| CountedPath {
-        calls: &calls,
-        client: &fs,
-        name,
-    };
+    let path = counted_paths(&fs, &calls);
     let paths = [path("/0"), path("/missing"), path("/2")];
     let results = fs.vopen_dirs_each(&paths).unwrap();
     assert!(results[0].is_ok() && results[2].is_ok());
