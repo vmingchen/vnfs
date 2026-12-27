@@ -1,4 +1,4 @@
-"""Exercise async COPY and callbacks over a shared TCP backchannel."""
+"""Exercise COPY grants, synchronous transfers and async callbacks."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -8,6 +8,8 @@ from pathlib import Path
 import select
 import socket
 import struct
+import subprocess
+import tempfile
 import sys
 import time
 
@@ -855,7 +857,81 @@ def check_copy_disabled(export):
     destination.unlink()
 
 
+def check_remote_ranges(binary, source, grant):
+    class Destination(Client):
+        port = 12050
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "target"
+        path.write_bytes(b"keep")
+        with subprocess.Popen([binary, "--rw", "--copy-peer", "127.0.0.1:12049",
+                               directory, "127.0.0.1:12050"], stdout=subprocess.PIPE) as server:
+            try:
+                check(server.stdout.readline().startswith(b"LISTEN "), "destination failed")
+                dst = Destination(2, owner=b"copy-destination")
+                state, fh = opened(dst, b"target")
+                target = words(PUTFH) + opaque(fh)
+                location = words(3) + opaque(b"tcp") + opaque(b"127.0.0.1.47.17")
+
+                def copy(offset, count, status):
+                    args = words(COPY) + grant + state
+                    args += struct.pack("!QQQIII", offset, 0, count, 1, 1, 1) + location
+                    reply = transact(dst, source, words(SAVEFH), target, args, status=status)
+                    check(read_words(reply, 2) == (COPY, status), "wrong remote COPY result")
+
+                copy(6, 2, INVAL)
+                copy(8, 0, INVAL)
+                check(path.read_bytes() == b"keep", "invalid remote COPY changed target")
+                copy(3, 0, 0)
+                check(path.read_bytes() == b"load", "COPY through EOF used the wrong range")
+                close_file(dst, fh, state)
+            finally:
+                server.terminate()
+
+
+def check_copy_notify(export, binary):
+    from replay import READ
+
+    notify = 61
+    owner = Client(2, owner=b"notify-owner")
+    partner = Client(2, owner=b"notify-reader")
+    path = export / "grant"
+    path.write_bytes(b"payload")
+    state, fh = opened(owner, b"grant", access=1)
+    put = words(PUTFH) + opaque(fh)
+    request = words(notify) + state + words(3) + opaque(b"tcp")
+    denied = transact(owner, put, request + opaque(b"127.0.0.1.47.20"), status=10089)
+    check(read_words(denied, 2) == (notify, 10089), "unauthorized partner accepted")
+    reply = transact(owner, put, request + opaque(b"127.0.0.1.47.18"))
+    expect_op(reply, notify)
+    check(read_words(reply, 3) == (0, 60, 0), "unexpected copy lease")
+    grant = reply.read(16)
+    check(grant != state and read_words(reply, 2) == (1, 3), "invalid grant or location")
+    check(read_opaque(reply) == b"tcp" and read_opaque(reply) == b"127.0.0.1.47.17",
+          "wrong source address")
+    check_remote_ranges(binary, put, grant)
+    read = words(READ) + grant + words(0, 0, 7)
+    reply = transact(partner, put, read)
+    expect_op(reply, READ)
+    check(read_words(reply, 1) == (1,) and read_opaque(reply) == b"payload", "grant read failed")
+    cancel = words(OFFLOAD_CANCEL) + grant
+    transact(partner, put, cancel, status=BAD_STATEID)
+    expect_op(transact(owner, put, cancel), OFFLOAD_CANCEL)
+    transact(partner, put, read, status=BAD_STATEID)
+    # The authorization must also disappear when its underlying OPEN closes.
+    reply = transact(owner, put, request + opaque(b"127.0.0.1.47.18"))
+    expect_op(reply, notify)
+    read_words(reply, 3)
+    grant = reply.read(16)
+    close_file(owner, fh, state)
+    transact(partner, put, words(READ) + grant + words(0, 0, 7), status=BAD_STATEID)
+    path.unlink()
+
+
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["notify"]:
+        check_copy_notify(Path(sys.argv[1]), sys.argv[3])
+        sys.exit(0)
     if sys.argv[2:3] == ["sync-copy"]:
         check_synchronous_copy(Path(sys.argv[1]), Path(sys.argv[3]))
         sys.exit(0)

@@ -10,6 +10,9 @@ case "$mode" in
     *) echo "usage: $0 [ro|rw|native-mount|cross-mounts|ports|client-suites|copy-clients|fault|replay|uncached|slots|large|sparse|xattr|posix-acl|offload|delegation|pnfs|legacy|protocol|locking|restart|python-restart|python-pressure|python-operations|python-frameworks] [ports fault options]" >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
+if [[ $mode == offload ]]; then
+    cargo test -p vnfs-test-server --locked --test inter_copy
+fi
 test_args=(-p vnfs-test-server --test live)
 python_test=''
 ports_root=''
@@ -592,6 +595,10 @@ PYREFERRAL
     fi
     if [[ $mode == offload ]]; then
         if [[ $minor == 1 ]]; then continue; fi
+        start_server copy-notify --rw --copy-peer 127.0.0.1:12050
+        as_user python3 -B crates/vnfs-test-server/tests/offload.py "$work/export" notify \
+            "$CARGO_TARGET_DIR/debug/vnfs-test-server"
+        stop_server
         start_server offload --rw --fail-on COPY:1:OFFLOAD_NO_REQS \
             --fail-on COPY_WORKER:2:IO --delay-on COPY_WORKER:3:1000 \
             --fail-on CB_OFFLOAD:3:IO

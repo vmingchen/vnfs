@@ -3,6 +3,10 @@
 //! Wrap a connected NFS backend in [`FsClient`] to use [`Vfsi`] and [`VfsiExt`].
 //! The [`api`] module provides portable requests, options, results, and errors.
 //!
+//! Copy between distinct connections with [`FsClient::copy_to_client`] or
+//! [`NfsVecFs::copy_to`]. Enable `server-copy` to try direct NFSv4.2 transfer
+//! before streaming file data through the client.
+//!
 //! Build a directory tree with [`VfsiExt::tree_builder`]. It creates missing
 //! parents and batches independent entries. For a new root under an existing
 //! directory, select [`api::TreeBuildMode::Fresh`] to write directly.

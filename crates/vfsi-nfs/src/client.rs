@@ -89,6 +89,16 @@ enum OwnerSlot {
 }
 
 impl NfsFh {
+    /// Import a filehandle supplied to a destination by inter-server COPY.
+    #[doc(hidden)]
+    pub fn from_copy_handle(bytes: &[u8]) -> Option<Self> {
+        (1..=NFS4_FHSIZE as usize)
+            .contains(&bytes.len())
+            .then(|| Self {
+                bytes: bytes.into(),
+            })
+    }
+
     #[cfg(test)]
     pub(crate) fn test_from_bytes(bytes: impl Into<Box<[u8]>>) -> Self {
         Self {
@@ -5079,6 +5089,34 @@ impl NfsClient {
         })
     }
 
+    pub(crate) fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.session.rpc.peer_addr()
+    }
+
+    pub(crate) fn notify_copy(
+        &mut self,
+        fh: &NfsFh,
+        id: stateid4,
+        destination: std::net::SocketAddr,
+    ) -> RpcResult<CompoundRes> {
+        let mut c = Compound::new();
+        c.tag(b"copy_notify");
+        c.putfh(&fh.as_nfs_fh());
+        c.copy_notify(id, destination);
+        let reply = self.call_compound_with_safety(&mut c, RequestSafety::Mutation)?;
+        self.session.expect_all_ok(&reply)?;
+        Ok(reply)
+    }
+
+    pub(crate) fn cancel_copy(&mut self, fh: &NfsFh, id: stateid4) -> RpcResult<()> {
+        let mut c = Compound::new();
+        c.tag(b"offload_cancel");
+        c.putfh(&fh.as_nfs_fh());
+        c.offload_cancel(id);
+        let reply = self.call_compound_with_safety(&mut c, RequestSafety::Mutation)?;
+        self.session.expect_all_ok(&reply)
+    }
+
     /// Copy bytes entirely on an NFSv4.2 server. The source filehandle is
     /// saved and the destination is current as required by RFC 7862.
     /// An indeterminate COPY is reported as an RPC error even when the
@@ -5090,11 +5128,19 @@ impl NfsClient {
     /// Issue multiple COPY operations in as few compounds as the negotiated
     /// operation limit permits.
     pub fn copy_many(&mut self, ops: &[CopyOp]) -> vfsi_core::EachResult<u64> {
+        self.copy_many_from(ops, None)
+    }
+
+    pub(crate) fn copy_many_from(
+        &mut self,
+        ops: &[CopyOp],
+        notification: Option<&CompoundRes>,
+    ) -> vfsi_core::EachResult<u64> {
         use vfsi_core::OpError;
         let mut prepared = Vec::with_capacity(ops.len());
         let mut rejected = Vec::new();
         for (index, op) in ops.iter().enumerate() {
-            if op.src_fh == op.dst_fh
+            if notification.is_none() && op.src_fh == op.dst_fh
                 || op.count != 0
                     && (op.src_offset.checked_add(op.count).is_none()
                         || op.dst_offset.checked_add(op.count).is_none())
@@ -5126,6 +5172,11 @@ impl NfsClient {
                     op.dst_offset,
                     op.count,
                 );
+                if let Some(reply) = notification {
+                    // SAFETY: the reply owns every netloc until fixed_results
+                    // finishes encoding and sending this synchronous request.
+                    unsafe { compound.remote_source(reply.copy_grant()) };
+                }
             },
             |reply, local, input| {
                 let op = prepared[input].1;

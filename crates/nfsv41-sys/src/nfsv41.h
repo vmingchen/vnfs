@@ -2705,13 +2705,11 @@ extern "C" {
 	typedef struct COPY_NOTIFY4args COPY_NOTIFY4args;
 
 	struct COPY_NOTIFY4res {
-		nfstime4 cnr_time;
-		netloc_type4        cna_type;
-		union {
-			utf8str_cis cnr_name;
-			utf8str_cis cnr_url;
-			netaddr4    cnr_addr;
-		};
+		nfsstat4 cnr_status;
+		nfstime4 cnr_lease_time;
+		stateid4 cnr_stateid;
+		u_int cnr_source_server_len;
+		netloc4 *cnr_source_server_val;
 	};
 	typedef struct COPY_NOTIFY4res COPY_NOTIFY4res;
 
@@ -7902,10 +7900,28 @@ extern "C" {
 		return true;
 	}
 
+	/* The C enum predates RFC 7863. Both COPY operations use wire values 1..3. */
+	static inline bool xdr_copy_netloc_type(XDR *xdrs, netloc_type4 *type)
+	{
+		if (xdrs->x_op == XDR_FREE)
+			return true;
+		enum_t wire = 0;
+		if (xdrs->x_op == XDR_ENCODE) {
+			if (*type < NL4_NAME || *type > NL4_NETADDR)
+				return false;
+			wire = (enum_t)*type + 1;
+		}
+		if (!inline_xdr_enum(xdrs, &wire) || wire < 1 || wire > 3)
+			return false;
+		if (xdrs->x_op == XDR_DECODE)
+			*type = (netloc_type4)(wire - 1);
+		return true;
+	}
+
 	static inline bool
 	xdr_netloc4(XDR *xdrs, netloc4 *objp)
 	{
-		if (!inline_xdr_enum(xdrs, (enum_t *)&objp->nl_type))
+		if (!xdr_copy_netloc_type(xdrs, &objp->nl_type))
 			return false;
 		switch (objp->nl_type) {
 		case NL4_NAME:
@@ -8216,19 +8232,8 @@ extern "C" {
 	{
 		if (!xdr_stateid4(xdrs, &objp->cna_stateid))
 			return false;
-		/* COPY_NOTIFY uses the final RFC 7863 discriminants (1–3).
-		 * Keep the legacy enum in the public C structure.
-		 */
-		if (xdrs->x_op != XDR_FREE) {
-			if (xdrs->x_op == XDR_ENCODE &&
-			    (objp->cna_type < NL4_NAME || objp->cna_type > NL4_NETADDR))
-				return false;
-			enum_t wire_type = xdrs->x_op == XDR_ENCODE ? (enum_t)objp->cna_type + 1 : 0;
-			if (!inline_xdr_enum(xdrs, &wire_type) || wire_type < 1 || wire_type > 3)
-				return false;
-			if (xdrs->x_op == XDR_DECODE)
-				objp->cna_type = (netloc_type4)(wire_type - 1);
-		}
+		if (!xdr_copy_netloc_type(xdrs, &objp->cna_type))
+			return false;
 		switch (objp->cna_type) {
 		case NL4_NAME:
 			return xdr_utf8str_cis(xdrs, &objp->cna_name);
@@ -8239,6 +8244,19 @@ extern "C" {
 		default:
 			return false;
 		}
+	}
+
+	static inline bool xdr_COPY_NOTIFY4res(XDR *xdrs, COPY_NOTIFY4res *objp)
+	{
+		if (!xdr_nfsstat4(xdrs, &objp->cnr_status))
+			return false;
+		if (objp->cnr_status != NFS4_OK)
+			return true;
+		return xdr_nfstime4(xdrs, &objp->cnr_lease_time) &&
+		       xdr_stateid4(xdrs, &objp->cnr_stateid) &&
+		       xdr_array(xdrs, (char **)&objp->cnr_source_server_val,
+		                 &objp->cnr_source_server_len, XDR_ARRAY_MAXLEN,
+		                 sizeof(netloc4), (xdrproc_t)xdr_netloc4);
 	}
 
 	static inline bool xdr_CLONE4args(XDR *xdrs, CLONE4args *objp)
@@ -9270,9 +9288,7 @@ extern "C" {
 			break;
 
 		case NFS4_OP_COPY_NOTIFY:
-			/* Only the status-only error arm is supported. */
-			if (!xdr_ILLEGAL4res(xdrs, &objp->nfs_resop4_u.opillegal) ||
-			    objp->nfs_resop4_u.opillegal.status == NFS4_OK)
+			if (!xdr_COPY_NOTIFY4res(xdrs, &objp->nfs_resop4_u.opoffload_notify))
 				return false;
 			break;
 		case NFS4_OP_CLONE:

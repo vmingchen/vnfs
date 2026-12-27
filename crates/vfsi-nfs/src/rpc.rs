@@ -323,6 +323,22 @@ pub struct RpcClient {
 unsafe impl Send for RpcClient {}
 
 impl RpcClient {
+    pub(crate) fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        use std::os::fd::BorrowedFd;
+        let mut fd: c_int = -1;
+        // SAFETY: the client and its TCP transport are live. CLGET_FD writes
+        // one int. Duplicate the descriptor before using the std socket API.
+        unsafe {
+            let control = (*(*self.clnt).cl_ops).cl_control?;
+            if !control(self.clnt, CLGET_FD, std::ptr::addr_of_mut!(fd).cast()) || fd < 0 {
+                return None;
+            }
+            TcpStream::from(BorrowedFd::borrow_raw(fd).try_clone_to_owned().ok()?)
+                .peer_addr()
+                .ok()
+        }
+    }
+
     /// Connect to `host` for the NFSv4 program using AUTH_SYS.
     pub fn connect(host: &str) -> RpcResult<RpcClient> {
         Self::connect_with_timeouts(host, Duration::from_secs(10), Duration::from_secs(5))
@@ -1026,4 +1042,13 @@ mod bounded_auth_refresh_tests {
             }
         }
     }
+}
+
+/// Share a service already started by the embedded NFS test server.
+///
+/// # Safety
+/// The caller must have initialized libntirpc with compatible request callbacks.
+#[doc(hidden)]
+pub unsafe fn use_initialized_service() {
+    let _ = SVC_INIT.set(Ok(()));
 }

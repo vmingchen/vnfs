@@ -37,6 +37,36 @@ start at the configured export root. `FsClient` and `VfsiExt` come with
 `vfsi-nfs`. Use `vread_each` if you want to keep the contents of one file
 when the other is missing.
 
+## Copy between NFS servers
+
+Enable the `server-copy` Cargo feature to let the destination fetch a file
+directly from the source. Each path is relative to its own client's export.
+
+```rust,no_run
+use vfsi_nfs::{FsClient, NfsVecFs};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let source = FsClient::new(NfsVecFs::connect_minor("source.example.com", 2)?);
+    let archive = FsClient::new(NfsVecFs::connect_minor("archive.example.com", 2)?);
+    let bytes = source.copy_to_client("/report", &archive, "/report.bak")?;
+    println!("Copied {bytes} bytes");
+    Ok(())
+}
+```
+
+For unwrapped connections use `NfsVecFs::copy_to`. With two different
+NFSv4.2 servers the client requests a source grant with `COPY_NOTIFY`,
+forwards the grant and source addresses in synchronous `COPY` requests,
+then sends `OFFLOAD_CANCEL` to release the grant. Both servers must allow
+the transfer and the destination must be able to reach the source.
+
+Without offload support, or after a definite rejection before progress,
+the client streams bounded chunks. A partial or uncertain COPY is never
+restarted automatically. This copies file contents and resizes the target
+on success. The source size is sampled before opening the target. An early
+EOF fails the copy, and concurrent writes can change the data read. A failure
+may leave a created or partially updated file.
+
 ## Build a directory tree
 
 Describe the layout once and let `TreeBuilder` create missing directories

@@ -795,6 +795,21 @@ pub trait VectorBackend: HandleBackend {
         unsupported_vector(pairs.len())
     }
 
+    /// Copy a regular file between distinct clients of the same backend type.
+    fn copy_to_backend(
+        &mut self,
+        _source: &std::path::Path,
+        _destination: &mut Self,
+        _target: &std::path::Path,
+    ) -> vfsi_core::OpResult<u64>
+    where
+        Self: Sized,
+    {
+        Err(vfsi_core::OpError::not_attempted(
+            std::io::ErrorKind::Unsupported.into(),
+        ))
+    }
+
     fn vcopy_impl(
         &mut self,
         pairs: &[ExtentPair],

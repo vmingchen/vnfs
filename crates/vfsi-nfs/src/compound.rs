@@ -662,6 +662,52 @@ impl Compound {
         self.push(op);
     }
 
+    pub(crate) fn copy_notify(&mut self, id: stateid4, dest: std::net::SocketAddr) {
+        let netid = if dest.is_ipv4() {
+            b"tcp\0".as_slice()
+        } else {
+            b"tcp6\0".as_slice()
+        };
+        let uaddr = format!("{}.{}.{}\0", dest.ip(), dest.port() >> 8, dest.port() & 255);
+        let addr = netaddr4 {
+            r_netid: self.keep(netid).0,
+            r_addr: self.keep(uaddr.as_bytes()).0,
+        };
+        self.cache_reply = true;
+        self.push(nfs_argop4 {
+            argop: nfs_opnum4_NFS4_OP_COPY_NOTIFY,
+            nfs_argop4_u: nfs_argop4__bindgen_ty_1 {
+                opoffload_notify: COPY_NOTIFY4args {
+                    cna_stateid: id,
+                    cna_type: netloc_type4_NL4_NETADDR,
+                    __bindgen_anon_1: COPY_NOTIFY4args__bindgen_ty_1 { cna_addr: addr },
+                },
+            },
+        });
+    }
+
+    // The caller retains the entire decoded notification until dispatch ends.
+    pub(crate) unsafe fn remote_source(&mut self, grant: &COPY_NOTIFY4res) {
+        let op = self.ops.last_mut().unwrap();
+        assert_eq!(op.argop, nfs_opnum4_NFS4_OP_COPY);
+        // SAFETY: this is the COPY just appended by the compound builder.
+        let copy = unsafe { &mut op.nfs_argop4_u.opcopy };
+        copy.ca_src_stateid = grant.cnr_stateid;
+        copy.ca_source_server_len = grant.cnr_source_server_len;
+        copy.ca_source_server_val = grant.cnr_source_server_val;
+        self.cache_reply = true;
+    }
+
+    pub(crate) fn offload_cancel(&mut self, id: stateid4) {
+        self.cache_reply = true;
+        self.push(nfs_argop4 {
+            argop: nfs_opnum4_NFS4_OP_OFFLOAD_CANCEL,
+            nfs_argop4_u: nfs_argop4__bindgen_ty_1 {
+                opoffload_cancel: OFFLOAD_CANCEL4args { oca_stateid: id },
+            },
+        });
+    }
+
     pub fn close(&mut self, seqid: u32, stateid: &stateid4) {
         let op = nfs_argop4 {
             argop: nfs_opnum4_NFS4_OP_CLOSE,
@@ -1390,6 +1436,8 @@ fn response_op_status(ro: &nfs_resop4) -> u32 {
             nfs_opnum4_NFS4_OP_READ => ro.nfs_resop4_u.opread.status,
             nfs_opnum4_NFS4_OP_WRITE => ro.nfs_resop4_u.opwrite.status,
             nfs_opnum4_NFS4_OP_COMMIT => ro.nfs_resop4_u.opcommit.status,
+            nfs_opnum4_NFS4_OP_COPY_NOTIFY => ro.nfs_resop4_u.opoffload_notify.cnr_status,
+            nfs_opnum4_NFS4_OP_OFFLOAD_CANCEL => ro.nfs_resop4_u.opoffload_cancel.ocr_status,
             nfs_opnum4_NFS4_OP_COPY => ro.nfs_resop4_u.opcopy.cr_status,
             nfs_opnum4_NFS4_OP_CLOSE => ro.nfs_resop4_u.opclose.status,
             nfs_opnum4_NFS4_OP_EXCHANGE_ID => ro.nfs_resop4_u.opexchange_id.eir_status,
@@ -1590,6 +1638,12 @@ impl CompoundRes {
         let ro = self.expect_op(i, nfs_opnum4_NFS4_OP_COMMIT, "COMMIT");
         // SAFETY: expect_op verifies the discriminator and success status.
         unsafe { ro.nfs_resop4_u.opcommit.COMMIT4res_u.resok4.writeverf }
+    }
+
+    pub(crate) fn copy_grant(&self) -> &COPY_NOTIFY4res {
+        let op = self.expect_op(2, nfs_opnum4_NFS4_OP_COPY_NOTIFY, "COPY_NOTIFY");
+        // SAFETY: a successful notification owns the decoded list until drop.
+        unsafe { &op.nfs_resop4_u.opoffload_notify }
     }
 
     /// The successful NFSv4.2 COPY result at resop `i`.

@@ -1,3 +1,4 @@
+pub(crate) mod inter_copy;
 use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata};
 use std::io;
@@ -865,6 +866,7 @@ pub fn mutation_result_size(operation: nfs_opnum4) -> Option<usize> {
         nfs_opnum4_NFS4_OP_OPEN => 56,
         nfs_opnum4_NFS4_OP_CREATE => 32,
         nfs_opnum4_NFS4_OP_COPY => 32,
+        nfs_opnum4_NFS4_OP_COPY_NOTIFY if inter_copy::enabled() => 104,
         nfs_opnum4_NFS4_OP_RENAME | nfs_opnum4_NFS4_OP_RENAME2 => 40,
         nfs_opnum4_NFS4_OP_LINK
         | nfs_opnum4_NFS4_OP_REMOVE
@@ -1420,6 +1422,8 @@ pub(crate) fn status(error: io::Error) -> nfsstat4 {
 
 #[derive(Default)]
 pub struct Current {
+    pub peer: Option<std::net::IpAddr>,
+    pub foreign: Option<inter_copy::ForeignSource>,
     pub after_lookup: bool,
     pub create_sync: crate::export::CreateSync,
     pub handle: Option<Handle>,
@@ -1434,6 +1438,12 @@ pub struct Current {
 }
 
 impl Current {
+    pub fn set_foreign(&mut self, source: inter_copy::ForeignSource) {
+        self.handle = None;
+        self.state = None;
+        self.saved = None;
+        self.foreign = Some(source);
+    }
     pub fn saved_parent(&self) -> bool {
         self.saved
             .is_some_and(|(handle, _)| self.handle == Some(handle))
@@ -2156,6 +2166,10 @@ pub unsafe fn execute_shared(
                     }
                     .map_err(status)?;
                     &opened_file
+                } else if !seek
+                    && let Some(reader) = inter_copy::reader(current, export, handle, id)
+                {
+                    reader?
                 } else {
                     match current.io_data(export, client, handle, id, false) {
                         // VFS can inspect extents through either descriptor mode.
@@ -2252,7 +2266,8 @@ pub(crate) fn execute_copy<'a>(
     }
     require_data_write(export)?;
     if copy.ca_source_server_len != 0 {
-        return Err(nfsstat4_NFS4ERR_NOTSUPP);
+        let copied = inter_copy::pull(lock, guard, copy, current, client)?;
+        return sync_copy_response(guard.as_deref().unwrap(), out, copied);
     }
     let (source, _) = current.saved.ok_or(nfsstat4_NFS4ERR_NOFILEHANDLE)?;
     let destination = current.handle()?;
@@ -2344,10 +2359,13 @@ pub(crate) fn execute_copy<'a>(
         }
         result?
     };
+    sync_copy_response(guard.as_deref().unwrap(), out, copied)
+}
+fn sync_copy_response(export: &Export, out: &mut Words, copied: u64) -> Result<(), nfsstat4> {
     out.word(0);
     out.wide(copied);
     out.word(stable_how4_FILE_SYNC4);
-    out.0.extend(guard.as_deref().unwrap().write_verifier);
+    out.0.extend(export.write_verifier);
     out.word(1);
     out.word(1);
     Ok(())
@@ -3449,7 +3467,9 @@ pub unsafe fn execute(
             nfs_opnum4_NFS4_OP_OFFLOAD_CANCEL => {
                 let file = export.wire_handle(current.handle()?).map_err(status)?;
                 let id = current.offload_stateid(op.nfs_argop4_u.opoffload_cancel.oca_stateid)?;
-                offload::cancel(client, &file, id)?;
+                if !inter_copy::cancel(client, current.handle()?, id) {
+                    offload::cancel(client, &file, id)?;
+                }
             }
             nfs_opnum4_NFS4_OP_SETXATTR | nfs_opnum4_NFS4_OP_REMOVEXATTR => {
                 require_writable(export)?;
@@ -3593,10 +3613,14 @@ pub unsafe fn execute(
                     current.handle = None;
                 }
             }
-            // The pinned Ganesha VFS recognizes these NFSv4.2 operations.
-            nfs_opnum4_NFS4_OP_COPY_NOTIFY
-            | nfs_opnum4_NFS4_OP_CLONE
-            | nfs_opnum4_NFS4_OP_WRITE_SAME => {
+            nfs_opnum4_NFS4_OP_COPY_NOTIFY => inter_copy::notify(
+                export,
+                current,
+                client,
+                op.nfs_argop4_u.opoffload_notify,
+                out,
+            )?,
+            nfs_opnum4_NFS4_OP_CLONE | nfs_opnum4_NFS4_OP_WRITE_SAME => {
                 return Err(nfsstat4_NFS4ERR_NOTSUPP);
             }
             // EXCHANGE_ID selects SP4_NONE, so clients cannot set an SSV.

@@ -477,8 +477,8 @@ impl NfsRecoveryPolicy {
 ///
 /// `requests` counts COPY compounds sent to the server, `operations` counts
 /// COPY operations acknowledged successfully, and `fallbacks` counts runtime
-/// downgrades to the client-side implementation after the server rejected
-/// COPY.
+/// downgrades to client streaming. Inter-server copies count on the
+/// destination, including fallbacks after a source COPY_NOTIFY rejection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NfsServerCopyStats {
     pub requests: u64,
@@ -687,7 +687,7 @@ impl NfsVecFs {
     }
 
     /// Whether this connection will currently attempt NFSv4.2 server COPY.
-    /// The value becomes false if the server rejects COPY at runtime.
+    /// A local COPY rejection may disable it. A peer-specific rejection does not.
     pub fn server_copy_enabled(&self) -> bool {
         self.server_copy_enabled
     }

@@ -182,7 +182,27 @@ A miss falls back to descriptor-relative lookup.
 Creating character and block devices requires the daemon's OS credentials
 to have permission to create device nodes. GETATTR exposes
 filesystem capacity and free space. NFSv4.2 supports ALLOCATE, DEALLOCATE,
-SEEK, READ_PLUS, IO_ADVISE, and server-side COPY within one export.
+SEEK, READ_PLUS, IO_ADVISE, and server-side COPY.
+
+To test inter-server COPY, run two processes with separate export directories.
+Start each command in its own terminal.
+
+```sh
+vnfs-test-server --copy-peer 127.0.0.1:12050 /tmp/source 127.0.0.1:12049
+vnfs-test-server --rw --copy-peer 127.0.0.1:12049 /tmp/target 127.0.0.1:12050
+```
+
+The repeatable `--copy-peer` option allows exact loopback TCP endpoints.
+Without it, COPY_NOTIFY and inter-server COPY are disabled. The source
+issues a file-specific grant. Reads must begin within 60 seconds and check
+the peer IP, grant and original open state. The owner can revoke the grant
+with OFFLOAD_CANCEL. The destination pulls consecutive ranges using READ
+and syncs the file before replying. This trusted AUTH_SYS fixture supports
+synchronous transfers using PUTFH, SAVEFH, PUTFH, COPY. It does not
+authenticate separate processes sharing a loopback IP. Use isolated test
+exports. Run `scripts/test-vnfs-server.sh offload` for the two-server tests.
+
+For intra-export and inter-server copies, the following controls apply.
 Use `--no-copy-offload` to reject COPY with NFS4ERR_NOTSUPP and exercise
 client-side fallback, matching Ganesha's `Copy_Offload = false`.
 Use `--max-copy-workers N` to cap active COPY jobs from 1 to 256
@@ -194,10 +214,9 @@ to one range of at most that size, starting at 1 MiB. This combines
 Ganesha's `Short_Copy = true` with `Copy_Offload_Chunk_Size`. The server
 validates the full requested range before applying the limit. By default,
 synchronous COPY transfers the full range while other compounds can proceed.
-IO_ADVISE accepts open, lock, and delegation state IDs. The server recognizes
-COPY_NOTIFY, CLONE, and WRITE_SAME and returns NFS4ERR_NOTSUPP, matching
-Ganesha’s VFS fixture. A client
-can use open, lock, delegation, or anonymous state IDs for COPY. Anonymous
+IO_ADVISE accepts open, lock, and delegation state IDs. CLONE and WRITE_SAME
+return NFS4ERR_NOTSUPP. A client can use open, lock, delegation, or
+anonymous state IDs for intra-export COPY. Anonymous
 COPY observes share reservations and can use an unlinked endpoint while live
 open or delegation state retains it. COPY refreshes destination attributes
 when it writes data, including when an asynchronous worker completes.

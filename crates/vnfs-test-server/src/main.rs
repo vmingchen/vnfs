@@ -1020,6 +1020,14 @@ unsafe fn sequence_compound(
                 highest_slot,
             }) => {
                 let mut current = operations::Current::new(args.minorversion);
+                if operations::inter_copy::enabled() && args.minorversion == 2 {
+                    let fd = std::os::fd::BorrowedFd::borrow_raw((*(*req).rq_xprt).xp_fd);
+                    current.peer = socket2::SockRef::from(&fd)
+                        .peer_addr()
+                        .ok()
+                        .and_then(|a| a.as_socket())
+                        .map(|a| a.ip());
+                }
                 current.backchannel = channel.map(|channel| (sequence, channel));
                 let export = EXPORT.get().unwrap();
                 let read = export.read().unwrap();
@@ -1350,6 +1358,13 @@ unsafe fn sequence_compound(
                             compound_fault(&mut current, ops[position - 1].argop, op.argop)
                         {
                             faults::reject(op, status, &mut body)
+                        } else if args.minorversion == 2
+                            && let Some(source) = operations::inter_copy::foreign(&ops[position..])
+                        {
+                            source.map(|s| current.set_foreign(s))
+                        } else if op.argop == nfs_opnum4_NFS4_OP_SAVEFH && current.foreign.is_some()
+                        {
+                            Ok(())
                         } else if op.argop == nfs_opnum4_NFS4_OP_COPY {
                             operations::execute_copy(
                                 export,
@@ -1598,6 +1613,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut cross_mounts = false;
     let mut blocking_locks = true;
     let mut copy_offload = true;
+    let mut copy_peers = Vec::new();
     let mut max_copy_workers = offload::DEFAULT_COPY_WORKERS;
     let mut short_copy_limit = None;
     let mut max_read_size = session::MAX_IO;
@@ -1631,7 +1647,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let root = loop {
         let arg = args
             .next()
-            .ok_or("usage: vnfs-test-server [--rw] [--rename2] [--metadata-only] [--delegations|--read-delegations] [--pnfs] [--posix-acl] [--referrals] [--cross-mounts] [--no-blocking-locks] [--no-copy-offload] [--max-copy-workers N] [--short-copy BYTES] [--max-read BYTES] [--max-write BYTES] [--force-sync-writes] [--max-read-offset BYTES] [--max-write-offset BYTES] [--filesystem-id MAJOR.MINOR] [--max-open-states-per-client N] [--max-client-ids N] [--enforce-utf8-validation] [--no-link-support] [--no-symlink-support] [--no-set-client-time] [--umask OCTAL] [--readdir-verifier boot|change|none] [--readdir-reply-bytes N] [--readdir-max-entries N] [--attribute-cache-seconds N] [--slots N] [--minor-versions 0,1,2] [--lease-seconds N] [--grace-seconds N] [--state-dir DIRECTORY] [--rpcbind] [--sec-type sys|none|sys,none] [--gss SERVICE] [--gss-protection krb5|krb5i|krb5p] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
+            .ok_or("usage: vnfs-test-server [--rw] [--rename2] [--metadata-only] [--delegations|--read-delegations] [--pnfs] [--posix-acl] [--referrals] [--cross-mounts] [--no-blocking-locks] [--no-copy-offload] [--copy-peer ADDRESS] [--max-copy-workers N] [--short-copy BYTES] [--max-read BYTES] [--max-write BYTES] [--force-sync-writes] [--max-read-offset BYTES] [--max-write-offset BYTES] [--filesystem-id MAJOR.MINOR] [--max-open-states-per-client N] [--max-client-ids N] [--enforce-utf8-validation] [--no-link-support] [--no-symlink-support] [--no-set-client-time] [--umask OCTAL] [--readdir-verifier boot|change|none] [--readdir-reply-bytes N] [--readdir-max-entries N] [--attribute-cache-seconds N] [--slots N] [--minor-versions 0,1,2] [--lease-seconds N] [--grace-seconds N] [--state-dir DIRECTORY] [--rpcbind] [--sec-type sys|none|sys,none] [--gss SERVICE] [--gss-protection krb5|krb5i|krb5p] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
         if arg == "--rw" {
             writable = true;
         } else if arg == "--metadata-only" {
@@ -1650,6 +1666,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cross_mounts = true;
         } else if arg == "--no-blocking-locks" {
             blocking_locks = false;
+        } else if arg == "--copy-peer" {
+            copy_peers.push(
+                args.next()
+                    .and_then(|s| s.to_str()?.parse().ok())
+                    .ok_or("--copy-peer requires IP:port")?,
+            );
         } else if arg == "--no-copy-offload" {
             copy_offload = false;
         } else if arg == "--max-copy-workers" {
@@ -1957,6 +1979,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bound = bound_addr
         .as_socket()
         .ok_or("listener does not have an IP address")?;
+    operations::inter_copy::configure(bound, copy_peers)?;
     let mut sessions = session::Sessions::new(slots, bound)?;
     sessions.max_client_ids = max_client_ids;
     SESSIONS
@@ -1985,6 +2008,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if !svc_init(&mut params) {
             return Err("RPC initialization failed".into());
         }
+        vfsi_nfs::rpc::use_initialized_service();
         let xprt = svc_vc_ncreatef(
             listener.into_raw_fd(),
             0,

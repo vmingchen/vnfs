@@ -316,6 +316,206 @@ enum Destination {
 }
 
 impl NfsVecFs {
+    /// Copy a whole file between connections, returning the number of bytes copied.
+    ///
+    /// With server COPY enabled on both v4.2 connections the destination pulls
+    /// data directly from the source. Otherwise this streams bounded chunks
+    /// through the client. Existing destination files are resized on success.
+    /// Errors can leave a created or partially updated destination. An uncertain
+    /// or partially completed COPY is never restarted as a streaming copy.
+    pub fn copy_to(
+        &mut self,
+        source: impl AsRef<Path>,
+        destination: &mut Self,
+        target: impl AsRef<Path>,
+    ) -> vfsi_core::OpResult<u64> {
+        if vfsi_core::path::requires_directory(source.as_ref())
+            || vfsi_core::path::requires_directory(target.as_ref())
+        {
+            return Err(vfsi_core::OpError::not_attempted(
+                std::io::Error::from_raw_os_error(libc::ENOTDIR),
+            ));
+        }
+        destination.ensure_writable(1).map_err(copy_error)?;
+        let input = self
+            .open_raw_impl(source.as_ref(), libc::O_RDONLY, 0)
+            .map_err(copy_error)?;
+        let src = &self.open_files[&input.fd().unwrap()];
+        let (fh, id) = (src.fh.clone(), src.stateid);
+        let result = (|| {
+            let size = self.file_size(&fh).map_err(copy_error)?;
+            #[cfg(all(target_os = "linux", feature = "cache"))]
+            let guard = destination.fence_raw_paths();
+            let output = destination
+                .open_raw_impl(target.as_ref(), libc::O_WRONLY | libc::O_CREAT, 0o644)
+                .map_err(copy_error)?;
+            let dst = &destination.open_files[&output.fd().unwrap()];
+            let op = crate::client::CopyOp {
+                src_fh: fh,
+                src_stateid: id,
+                dst_fh: dst.fh.clone(),
+                dst_stateid: dst.stateid,
+                src_offset: 0,
+                dst_offset: 0,
+                count: size,
+            };
+            let result = self.transfer_to(destination, op);
+            #[cfg(all(target_os = "linux", feature = "cache"))]
+            if let Some(guard) = guard {
+                guard.resolve(
+                    true,
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.state() == vfsi_core::FailureState::Unknown),
+                );
+            }
+            finish_copy_cleanup(
+                result,
+                copy_slots(destination.close_temporary_descriptors(vec![output]), 1)
+                    .pop()
+                    .unwrap(),
+            )
+        })();
+        finish_copy_cleanup(
+            result,
+            copy_slots(self.close_temporary_descriptors(vec![input]), 1)
+                .pop()
+                .unwrap(),
+        )
+    }
+
+    fn transfer_to(
+        &mut self,
+        dst: &mut Self,
+        mut op: crate::client::CopyOp,
+    ) -> vfsi_core::OpResult<u64> {
+        use vfsi_core::internal::errors::from_rpc;
+        let same = self.server_identity() == dst.server_identity();
+        if same && op.src_fh == op.dst_fh {
+            return Err(copy_error(same_file_copy_error()));
+        }
+        let size = op.count;
+        let mut copied = 0;
+        if !same
+            && size > 0
+            && self.server_copy_enabled
+            && dst.server_copy_enabled
+            && let Some(peer) = dst.nfs.peer_addr()
+        {
+            match self.nfs.notify_copy(&op.src_fh, op.src_stateid, peer) {
+                Ok(grant) => {
+                    let id = grant.copy_grant().cnr_stateid;
+                    let result = dst.pull_granted(&mut op, &grant);
+                    // A cancellation failure must not cause a second copy. The
+                    // lease and the close of the source bound grant lifetime.
+                    let _ = self.nfs.cancel_copy(&op.src_fh, id);
+                    copied = result?;
+                }
+                Err(error) => {
+                    let error = copy_error(from_rpc(error));
+                    if !inter_server_rejection(&error) {
+                        return Err(error);
+                    }
+                }
+            }
+            if copied == 0 {
+                dst.server_copy_stats.fallbacks += 1;
+            }
+        }
+        if copied == 0 && size != 0 {
+            copied = copy_extent_data(
+                &mut dst.nfs,
+                0,
+                0,
+                Some(size),
+                |_, off, n| {
+                    let chunk = self
+                        .nfs
+                        .read(&op.src_fh, &op.src_stateid, off, n)
+                        .map_err(from_rpc)?;
+                    // The source size was sampled before opening the target.
+                    // A shorter stream must not cause a successful truncation.
+                    if chunk.1 && (chunk.0.len() as u64) < size - off {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                    Ok(chunk)
+                },
+                |nfs, off, data| {
+                    nfs.write(
+                        &op.dst_fh,
+                        &op.dst_stateid,
+                        off,
+                        &data[..data.len().min(nfs.per_op_bytes())],
+                    )
+                    .map(|(n, _)| n as usize)
+                    .map_err(from_rpc)
+                },
+            )?;
+        }
+        dst.nfs
+            .setattr(&op.dst_fh, None, Some(copied))
+            .map_err(from_rpc)
+            .map_err(|e| copy_after_effect(copy_error(e), copied))?;
+        Ok(copied)
+    }
+
+    // A zero return permits streaming. No failure after an acknowledged
+    // prefix, or of uncertain completion, can take that path.
+    fn pull_granted(
+        &mut self,
+        op: &mut crate::client::CopyOp,
+        grant: &crate::compound::CompoundRes,
+    ) -> vfsi_core::OpResult<u64> {
+        if grant.copy_grant().cnr_source_server_len == 0 {
+            // An empty list denotes a local COPY. Never reinterpret a foreign handle.
+            return Ok(0);
+        }
+        let size = op.count;
+        let mut copied = 0;
+        while copied < size {
+            op.src_offset = copied;
+            op.dst_offset = copied;
+            op.count = (size - copied).min(8 << 20);
+            self.server_copy_stats.requests += 1;
+            let results = self
+                .nfs
+                .copy_many_from(std::slice::from_ref(op), Some(grant));
+            let result = copy_slots(results, 1).pop().unwrap();
+            if copied == 0 && result.as_ref().is_err_and(inter_server_rejection) {
+                return Ok(0);
+            }
+            let n = result.map_err(|e| copy_after_effect(e, copied))?;
+            if n == 0 {
+                return Err(copy_after_effect(
+                    copy_error(std::io::ErrorKind::UnexpectedEof.into()),
+                    copied,
+                ));
+            }
+            self.server_copy_stats.operations += 1;
+            copied += n;
+        }
+        Ok(copied)
+    }
+}
+
+fn inter_server_rejection(error: &vfsi_core::OpError) -> bool {
+    if error.state() == vfsi_core::FailureState::Unknown || error.progress().is_some() {
+        return false;
+    }
+    let Some(vfsi_core::StatusCode::Nfs(status)) = vfsi_core::native_status(error.cause()) else {
+        return false;
+    };
+    is_server_copy_fallback_status(status)
+        || matches!(
+            status,
+            nfsstat4_NFS4ERR_PARTNER_NO_AUTH
+                | nfsstat4_NFS4ERR_PARTNER_NOTSUPP
+                | nfsstat4_NFS4ERR_BADHANDLE
+                | nfsstat4_NFS4ERR_STALE
+        )
+}
+
+impl NfsVecFs {
     fn pinned_source_handles(&mut self, paths: &[&Path]) -> Vec<vfsi_core::OpResult<NfsFh>> {
         let files: Vec<_> = paths
             .iter()

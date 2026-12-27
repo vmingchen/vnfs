@@ -1,9 +1,14 @@
 # nfsv41-sys
 
-Encode and decode NFSv4.1 requests and replies from Rust using the
+Encode and decode NFSv4.1 and NFSv4.2 requests and replies from Rust using the
 XDR codecs in NFS-Ganesha's vendored `nfsv41.h`. The bindings include
 `COMPOUND4args`, `nfs_argop4` and `nfs_resop4`, so protocol implementers
 can work directly with the wire types.
+
+For inter-server COPY, the codec handles COPY_NOTIFY grants and the
+source location array in COPY. Use the generated `NL4_*` constants for
+network locations. The codec translates the header's zero-based values
+to [RFC 7863](https://www.rfc-editor.org/rfc/rfc7863.html) wire values 1–3.
 
 The bindings are unsafe and require manual memory management. For a
 client that manages the protocol for you, see [vfsi-nfs](https://docs.rs/vfsi-nfs/)

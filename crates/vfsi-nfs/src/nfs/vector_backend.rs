@@ -1216,6 +1216,15 @@ impl VectorBackend for NfsVecFs {
         })
     }
 
+    fn copy_to_backend(
+        &mut self,
+        source: &Path,
+        destination: &mut Self,
+        target: &Path,
+    ) -> vfsi_core::OpResult<u64> {
+        self.copy_to(source, destination, target)
+    }
+
     fn vcopy_impl(
         &mut self,
         pairs: &[ExtentPair],

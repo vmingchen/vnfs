@@ -3,6 +3,37 @@
 use super::*;
 
 impl<F: VectorBackend> FsClient<F> {
+    /// Copy a file to a distinct client of the same backend type.
+    ///
+    /// The NFS backend attempts direct server transfer when enabled and
+    /// streams otherwise. Backends without cross-client support return
+    /// `Unsupported`. Use ordinary copy for a single client or its clones.
+    pub fn copy_to_client(
+        &self,
+        source: impl AsRef<Path>,
+        destination: &Self,
+        target: impl AsRef<Path>,
+    ) -> vfsi_core::OpResult<u64> {
+        use vfsi_core::OpError;
+        if Arc::ptr_eq(&self.inner, &destination.inner) {
+            return Err(OpError::not_attempted(
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
+        }
+        let (source, target) = (source.as_ref(), target.as_ref());
+        // Acquire both clients in a stable order even for A -> B and B -> A.
+        let (mut src, mut dst) = if Arc::as_ptr(&self.inner) < Arc::as_ptr(&destination.inner) {
+            (
+                self.lock().map_err(OpError::not_attempted)?,
+                destination.lock().map_err(OpError::not_attempted)?,
+            )
+        } else {
+            let dst = destination.lock().map_err(OpError::not_attempted)?;
+            (self.lock().map_err(OpError::not_attempted)?, dst)
+        };
+        src.copy_to_backend(source, &mut dst, target)
+    }
+
     pub(crate) fn observe_rename(&self, path: &Path) -> IoResult<vfsi_core::api::RenameGuard> {
         self.lock()?.rename_guard_impl(path)
     }

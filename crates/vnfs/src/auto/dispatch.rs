@@ -885,7 +885,13 @@ impl Auto {
             .collect();
         let mut slots = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
         for (index, (source, target)) in sources.iter_mut().zip(&mut targets).enumerate() {
-            if source.route.same_backend(&target.route) {
+            if source.route.same_backend(&target.route)
+                || (options.follow_source_symlinks()
+                    && matches!(
+                        (&source.route, &target.route),
+                        (Route::Nfs(_), Route::Nfs(_))
+                    ))
+            {
                 continue;
             }
             let (from, to) = pairs[index];
@@ -940,9 +946,13 @@ impl Auto {
             &sources,
             &targets,
             slots,
-            |route, batch| match route {
-                Route::Posix => self.mounted.vcopy_each(batch, options),
-                Route::Nfs(connection) => connection.client.vcopy_each(batch, options),
+            |route, target, batch| match (route, target) {
+                (Route::Nfs(src), Route::Nfs(dst)) if !route.same_backend(target) => Ok(batch
+                    .iter()
+                    .map(|(from, to)| src.client.copy_to_client(from, &dst.client, to).map(|_| ()))
+                    .collect()),
+                (Route::Posix, _) => self.mounted.vcopy_each(batch, options),
+                (Route::Nfs(connection), _) => connection.client.vcopy_each(batch, options),
             },
             |index, error| error.with_context("vcopy", pairs[index].1),
         )
@@ -1756,7 +1766,7 @@ impl Auto {
             &sources,
             &targets,
             slots,
-            |route, batch| match route {
+            |route, _, batch| match route {
                 Route::Posix => self.mounted.vrename_each(batch, options),
                 Route::Nfs(connection) => connection.client.vrename_each(batch, options),
             },
@@ -1785,13 +1795,19 @@ fn dispatch_pairs(
     sources: &[Resolved],
     targets: &[Resolved],
     mut slots: Vec<Option<vfsi_core::OpResult<()>>>,
-    mut dispatch: impl FnMut(&Route, &[(&Path, &Path)]) -> vfsi_core::EachResult<()>,
+    mut dispatch: impl FnMut(&Route, &Route, &[(&Path, &Path)]) -> vfsi_core::EachResult<()>,
     context: impl Fn(usize, vfsi_core::OpError) -> vfsi_core::OpError,
 ) -> vfsi_core::EachResult<()> {
     let mut start = 0;
     let mut batch = Vec::new();
     while start < sources.len() {
-        let end = cohort_end(sources, start);
+        let mut end = start + 1;
+        while end < sources.len()
+            && sources[start].route.same_backend(&sources[end].route)
+            && targets[start].route.same_backend(&targets[end].route)
+        {
+            end += 1;
+        }
         batch.clear();
         for index in start..end {
             if slots[index].is_none() {
@@ -1799,7 +1815,10 @@ fn dispatch_pairs(
             }
         }
         if !batch.is_empty() {
-            let results = route_results(dispatch(&sources[start].route, &batch), batch.len());
+            let results = route_results(
+                dispatch(&sources[start].route, &targets[start].route, &batch),
+                batch.len(),
+            );
             let pending = slots[start..end]
                 .iter_mut()
                 .enumerate()

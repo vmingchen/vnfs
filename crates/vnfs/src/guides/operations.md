@@ -252,8 +252,12 @@ Once connected, the client retains the remote filesystem root, credentials,
 and read-only policy. Reconnect and new sessions made from a
 resolved configuration do not consult the original kernel mount or discovery
 path. `Auto` shares clients across equivalent endpoint/export/version/credential
-mount aliases. Cross-client links and renames return `EXDEV`; native COPY returns
-unsupported so helpers can stream through the resolved clients. Initial
+mount aliases. Ordinary file copies across two direct NFS routes use
+`FsClient::copy_to_client`. With `server-copy`, different NFSv4.2 servers can
+transfer data directly using COPY_NOTIFY and COPY. Otherwise the client
+streams the data. A partial or uncertain COPY stops without replay.
+Symlink-preserving and reserved tree copies retain their separate routing
+rules. Cross-client links and renames return `EXDEV`. Initial
 link and rename routing can select the kernel for both operands when either
 requires kernel path resolution on their shared mount. These operations keep
 the selected route through execution.

@@ -84,3 +84,35 @@ fn putfh_failure_reply_uses_the_error_union_arm() {
         assert_eq!(support::encode_res(&mut reply), golden);
     }
 }
+
+#[test]
+fn copy_notify_success_uses_rfc_netloc_numbers_and_array() {
+    unsafe {
+        let mut location: netloc4 = std::mem::zeroed();
+        location.nl_type = netloc_type4_NL4_NETADDR;
+        location.__bindgen_anon_1.nl_addr = netaddr4 {
+            r_netid: c"tcp".as_ptr().cast_mut(),
+            r_addr: c"127.0.0.1.8.1".as_ptr().cast_mut(),
+        };
+        let mut op: nfs_resop4 = std::mem::zeroed();
+        op.resop = nfs_opnum4_NFS4_OP_COPY_NOTIFY;
+        let grant = &mut op.nfs_resop4_u.opoffload_notify;
+        grant.cnr_lease_time.seconds = 60;
+        grant.cnr_stateid.seqid = 1;
+        grant.cnr_source_server_len = 1;
+        grant.cnr_source_server_val = &mut location;
+        let mut reply: COMPOUND4res = std::mem::zeroed();
+        reply.resarray.resarray_len = 1;
+        reply.resarray.resarray_val = &mut op;
+        // Status, empty tag, one result, opcode, success, lease, stateid,
+        // one NL4_NETADDR, netid and universal address with XDR padding.
+        let mut expected: Vec<_> = [0u32, 0, 1, 61, 0, 0, 60, 0, 1, 0, 0, 0, 1, 3, 3]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        expected.extend(b"tcp\0");
+        expected.extend(13u32.to_be_bytes());
+        expected.extend(b"127.0.0.1.8.1\0\0\0");
+        assert_eq!(support::encode_res(&mut reply), expected);
+    }
+}

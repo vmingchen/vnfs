@@ -13644,38 +13644,26 @@ const _: () = {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct COPY_NOTIFY4res {
-    pub cnr_time: nfstime4,
-    pub cna_type: netloc_type4,
-    pub __bindgen_anon_1: COPY_NOTIFY4res__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union COPY_NOTIFY4res__bindgen_ty_1 {
-    pub cnr_name: utf8str_cis,
-    pub cnr_url: utf8str_cis,
-    pub cnr_addr: netaddr4,
+    pub cnr_status: nfsstat4,
+    pub cnr_lease_time: nfstime4,
+    pub cnr_stateid: stateid4,
+    pub cnr_source_server_len: u_int,
+    pub cnr_source_server_val: *mut netloc4,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of COPY_NOTIFY4res__bindgen_ty_1"]
-        [::std::mem::size_of::<COPY_NOTIFY4res__bindgen_ty_1>() - 16usize];
-    ["Alignment of COPY_NOTIFY4res__bindgen_ty_1"]
-        [::std::mem::align_of::<COPY_NOTIFY4res__bindgen_ty_1>() - 8usize];
-    ["Offset of field: COPY_NOTIFY4res__bindgen_ty_1::cnr_name"]
-        [::std::mem::offset_of!(COPY_NOTIFY4res__bindgen_ty_1, cnr_name) - 0usize];
-    ["Offset of field: COPY_NOTIFY4res__bindgen_ty_1::cnr_url"]
-        [::std::mem::offset_of!(COPY_NOTIFY4res__bindgen_ty_1, cnr_url) - 0usize];
-    ["Offset of field: COPY_NOTIFY4res__bindgen_ty_1::cnr_addr"]
-        [::std::mem::offset_of!(COPY_NOTIFY4res__bindgen_ty_1, cnr_addr) - 0usize];
-};
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    ["Size of COPY_NOTIFY4res"][::std::mem::size_of::<COPY_NOTIFY4res>() - 40usize];
+    ["Size of COPY_NOTIFY4res"][::std::mem::size_of::<COPY_NOTIFY4res>() - 56usize];
     ["Alignment of COPY_NOTIFY4res"][::std::mem::align_of::<COPY_NOTIFY4res>() - 8usize];
-    ["Offset of field: COPY_NOTIFY4res::cnr_time"]
-        [::std::mem::offset_of!(COPY_NOTIFY4res, cnr_time) - 0usize];
-    ["Offset of field: COPY_NOTIFY4res::cna_type"]
-        [::std::mem::offset_of!(COPY_NOTIFY4res, cna_type) - 16usize];
+    ["Offset of field: COPY_NOTIFY4res::cnr_status"]
+        [::std::mem::offset_of!(COPY_NOTIFY4res, cnr_status) - 0usize];
+    ["Offset of field: COPY_NOTIFY4res::cnr_lease_time"]
+        [::std::mem::offset_of!(COPY_NOTIFY4res, cnr_lease_time) - 8usize];
+    ["Offset of field: COPY_NOTIFY4res::cnr_stateid"]
+        [::std::mem::offset_of!(COPY_NOTIFY4res, cnr_stateid) - 24usize];
+    ["Offset of field: COPY_NOTIFY4res::cnr_source_server_len"]
+        [::std::mem::offset_of!(COPY_NOTIFY4res, cnr_source_server_len) - 40usize];
+    ["Offset of field: COPY_NOTIFY4res::cnr_source_server_val"]
+        [::std::mem::offset_of!(COPY_NOTIFY4res, cnr_source_server_val) - 48usize];
 };
 #[repr(C)]
 #[derive(Copy, Clone)]

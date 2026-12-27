@@ -21,6 +21,7 @@ or support for every optional argument, state protection method or FSAL.
 | File layouts with `--pnfs` | GETDEVICEINFO, GETDEVICELIST, LAYOUTGET, LAYOUTCOMMIT, LAYOUTRETURN |
 | v4.2 storage | ALLOCATE, DEALLOCATE, READ_PLUS, SEEK, IO_ADVISE |
 | v4.2 intra-export copies | COPY, OFFLOAD_STATUS, OFFLOAD_CANCEL |
+| v4.2 inter-server copies (opt-in) | COPY_NOTIFY, synchronous COPY, OFFLOAD_CANCEL |
 | v4.2 layout reports | LAYOUTERROR, LAYOUTSTATS |
 | v4.2 Linux user attributes | GETXATTR, SETXATTR, LISTXATTRS (LISTXATTR in the bindings), REMOVEXATTR |
 
@@ -32,7 +33,8 @@ DELEGPURGE, OPENATTR, GET_DIR_DELEGATION and WANT_DELEGATION return
 NOTSUPP. No shared secret is negotiated, so SET_SSV returns INVAL.
 The v4.0-only operations OPEN_CONFIRM, RENEW, SETCLIENTID,
 SETCLIENTID_CONFIRM and RELEASE_LOCKOWNER return NOTSUPP in a session.
-COPY_NOTIFY, WRITE_SAME and CLONE return NOTSUPP in v4.2. A v4.2 operation
+WRITE_SAME and CLONE return NOTSUPP in v4.2. COPY_NOTIFY returns NOTSUPP
+unless `--copy-peer` enables the two-server fixture. A v4.2 operation
 sent to v4.1 returns OP_ILLEGAL. A recognized operation can be targeted by a
 failure or delay rule even when its ordinary result is NOTSUPP. Reply drops
 require successful execution.
