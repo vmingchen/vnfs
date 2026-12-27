@@ -36,8 +36,13 @@ fields in `optional_attributes`. Check `attrs->returned` before using a
 best-effort field. Missing optional values leave the rest of the listing usable.
 MODE and any requested scoped identity are mandatory.
 
-The helper
-`vfsi_dynamic_load()` resolves the common optional port-facing symbols and
+Use `vfsi_dynamic_open(&api, path, vfsi_has_directory_cursors, &error)` to
+open a library and require cursor support in one call. Pass a null predicate
+to require only the base ABI. Failure closes any new handle and leaves the
+output table untouched. On success keep the handle until all SDK objects
+have been released, then call `dlclose(api.handle)`.
+
+For a handle you already own, `vfsi_dynamic_load()` resolves the common optional port-facing symbols and
 checks the ABI once, so each application does not need to maintain its own
 `dlsym` declarations. The caller still owns the `dlopen` handle, decides which
 optional operations it requires, and keeps the library loaded until all calls

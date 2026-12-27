@@ -1,6 +1,6 @@
 /* Optional convenience loader for applications that dlopen libvfsi_c.
  *
- * Include vfsi.h first. This does not own or close `handle`; the caller keeps
+ * Include vfsi.h first. After a successful open or load, the caller keeps
  * the library loaded for as long as any function pointer may be used.
  * Linux consumers should link with -ldl (required on older glibc releases).
  */
@@ -127,6 +127,33 @@ static inline int vfsi_dynamic_load(vfsi_dynamic_api *api, void *handle) {
 
 #undef VFSI_DYNAMIC_SYMBOL
   return 0;
+}
+
+/* Publish a complete table only after checking all caller requirements.
+ * Pass an unused output table. Close api->handle after the last SDK object
+ * and call. On failure the table is untouched and the library is released.
+ * For dlopen failures only, error receives a borrowed dlerror diagnostic.
+ */
+static inline bool vfsi_dynamic_open(vfsi_dynamic_api *api, const char *library,
+    bool (*supports)(const vfsi_dynamic_api *), const char **error) {
+  vfsi_dynamic_api candidate;
+  void *handle;
+  if (error)
+    *error = NULL;
+  if (!api || !library || !*library)
+    return false;
+  handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
+  if (!handle) {
+    if (error)
+      *error = dlerror();
+    return false;
+  }
+  if (vfsi_dynamic_load(&candidate, handle) || (supports && !supports(&candidate))) {
+    dlclose(handle);
+    return false;
+  }
+  *api = candidate;
+  return true;
 }
 
 #endif /* VFSI_DYNAMIC_H */

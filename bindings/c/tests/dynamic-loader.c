@@ -76,9 +76,28 @@ static void *fixture_dlsym(void *handle, const char *name)
 }
 
 #undef RETURN_SYMBOL
+static int closed;
+static void *fake_open(const char *path, int flags)
+{
+    assert(flags == (RTLD_NOW | RTLD_LOCAL));
+    return strcmp(path, "ok") ? NULL : &fixture;
+}
+static char *fake_error(void) { return "unavailable"; }
+static int fake_close(void *handle)
+{
+    assert(handle == &fixture);
+    closed++;
+    return 0;
+}
+#define dlopen fake_open
+#define dlerror fake_error
+#define dlclose fake_close
 #define dlsym fixture_dlsym
 #include "vfsi_dynamic.h"
 #undef dlsym
+#undef dlopen
+#undef dlerror
+#undef dlclose
 
 static int freed;
 
@@ -140,6 +159,20 @@ int main(void)
     assert(vfsi_dynamic_load(&api, &fixture) == ENOSYS);
     fixture = MISSING_FREE;
     assert(vfsi_dynamic_load(&api, &fixture) == ENOSYS);
+
+    const char *error;
+    vfsi_dynamic_api opened = {0};
+    assert(!vfsi_dynamic_open(&opened, "bad", NULL, &error));
+    assert(error && !strcmp(error, "unavailable") && !closed);
+    fixture = WRONG_ABI;
+    assert(!vfsi_dynamic_open(&opened, "ok", NULL, &error));
+    assert(!error && !opened.handle && closed == 1);
+    fixture = OPTIONALS_ABSENT;
+    assert(!vfsi_dynamic_open(&opened, "ok", vfsi_has_directory_cursors, &error));
+    assert(!error && !opened.handle && !opened.free && closed == 2);
+    assert(vfsi_dynamic_open(&opened, "ok", NULL, &error));
+    assert(!error && opened.handle == &fixture && opened.free && closed == 2);
+    fake_close(opened.handle);
 
     uint32_t (*version)(void) = NULL;
     fixture = OPTIONALS_ABSENT;
