@@ -79,7 +79,7 @@ recursive SMB pruning coverage by silently falling back.
 
 The four-port workflow now triggers on relevant source, SDK, registry and check
 changes in main pushes and pull requests, in addition to schedule and dispatch.
-It also runs a frozen ABI-v3 client (without today's header) and optional-symbol
+It also runs an independent ABI-v4 layout client (without today's header) and optional-symbol
 loader cases. Mirror promotion checks the latest eligible **same-commit main**
 CI and port-workflow runs, and refuses missing, pending, failed, wrong-SHA or
 wrong-branch results before installing the mirror key. A newer pending/failed

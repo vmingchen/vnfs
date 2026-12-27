@@ -65,9 +65,9 @@ Uncommitted port edits are excluded. Git/rsync use the development C SDK;
 coreutils/findutils run library tests and feature-enabled builds, and findutils
 has CLI parity checks. This is local/POSIX coverage; live NFS remains separate.
 `ecosystem/versions.toml` records the published package and registered port baseline.
-A separate workflow job retains frozen ABI-v3 old-client and optional-symbol checks.
+A separate workflow job retains independent ABI-v4 layout and optional-symbol checks.
 Mirror promotion requires successful CI and compatibility runs for the same main
-commit, including completed, successful registry, ABI-v3, and Git, rsync,
+commit, including completed, successful registry, ABI-v4, and Git, rsync,
 coreutils, and findutils jobs. Missing or skipped jobs fail the gate. Check
 readiness with `python3 ci/check-promotion.py COMMIT`; for a path-filtered docs-only
 commit, manually dispatch the port workflow first.

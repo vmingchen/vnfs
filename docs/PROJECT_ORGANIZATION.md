@@ -240,7 +240,7 @@ and run integration unit tests and feature-enabled application builds; findutils
 also compares CLI results against its ordinary traversal. This local/POSIX
 coverage does not establish live NFS or SMB behavior. The registry separately
 pins Ganesha infrastructure, which is not an application-matrix entry.
-The workflow also checks a frozen ABI-v3 old client and optional-symbol loading.
+The workflow also checks an independent ABI-v4 layout client and optional-symbol loading.
 Local runners and live coverage are documented in [scripts/README.md](../scripts/README.md).
 
 ABI changes require the registered C ports to pass or explicitly move to a new
@@ -284,7 +284,7 @@ guarantee.
 The `Promote VFSI mirror` workflow requires an explicit canonical commit and a
 successful canonical-main push CI run **and** a successful four-port workflow
 for that exact commit. The port run must contain completed, successful registry,
-ABI-v3, Git, rsync, coreutils, and findutils jobs; missing or skipped jobs fail
+ABI-v4, Git, rsync, coreutils, and findutils jobs; missing or skipped jobs fail
 promotion. The latest eligible run of each workflow must be complete and green;
 an older success cannot hide a newer failure or pending run. Feature-branch
 success does not replace the required main-commit evidence. Docs-only
@@ -310,10 +310,9 @@ registered port revisions plus the current development code baseline. Rust
 release revisions come from the published crate's `.cargo_vcs_info.json`;
 Python revisions come from immutable release tags. A version number alone does
 not imply that unreleased development changes are present in a registry artifact.
-Scoped C identity starts at `0377596` and is published in `vfsi-c` 0.3.11,
-preserving ABI v3. Git pins that public SDK and uses the header and library paths
-emitted by its SDK builder. Its public-package CI exercises the released SDK;
-platform compatibility separately tests the current development SDK.
+Git and rsync now build against a pinned vNFS checkout for C ABI v4.
+The published C package baseline still records the ABI shipped on crates.io.
+Update that baseline only after publishing the new SDK.
 
 Keep package repository, documentation, issue, and changelog URLs directed to
 `vmingchen/vnfs`. The organization mirror is a discovery entry point, not a

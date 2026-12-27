@@ -56,7 +56,7 @@ Choose the starting layer from the current boundaries:
   `adapters/vseaweedfs` are detached;
   root `cargo test --workspace` omits them. The full Rust runner tests them
   explicitly.
-- C SDK changes: `vfsi-c` tests plus relevant header, ABI-v3, and optional-symbol
+- C SDK changes: `vfsi-c` tests plus relevant header, ABI layout, and optional-symbol
   checks under `ci/ports`.
 - CI scripts: `python3 scripts/test-ci-scripts.py` and affected shell syntax checks.
 
