@@ -3682,3 +3682,18 @@ fn replacement_rejects_directory_spellings_before_staging_any_sibling() {
         assert_eq!(fs.opens.get(), 0);
     }
 }
+
+#[test]
+fn prefetch_read_rejection_preserves_skipped_metadata() {
+    let fs = PortableFs::default();
+    fs.shape.set(6);
+    let src = fs.vattrs_nofollow(&["src"]).unwrap().pop().unwrap();
+    let entries = [tree_symlink(), DirEntry::new("src".into(), src)];
+    let files = fs.vprefetch_entries(&entries, Default::default()).unwrap();
+    assert!(files[0].as_ref().unwrap().attrs.is_symlink());
+    assert_eq!(
+        files[1].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::NotAttempted
+    );
+    assert_eq!(fs.reads.get(), 1);
+}

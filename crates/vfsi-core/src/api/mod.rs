@@ -91,6 +91,8 @@ mod metadata;
 pub use metadata::{AttrsOptions, SetAttrs, SetAttrsOp};
 mod mkdir;
 pub use mkdir::CreateDirOp;
+mod prefetch;
+pub use prefetch::{PrefetchOptions, PrefetchedFile};
 mod read;
 pub use read::{ReadOp, ReadOptions, ReadOutput};
 mod replace;
@@ -160,9 +162,10 @@ pub mod prelude {
     pub use super::{
         AsTarget, Attributes, AttrsOptions, ControlFlow, CopyOptions, CreateDirOp, EachResult,
         FsObjHandle, IoError, IoResult, ListDirControl, ListDirOptions, OpenFlags, OpenOp,
-        OpenedDir, OpenedFile, ReadOp, ReadOptions, ReadOutput, RemoveMode, RemoveOptions,
-        RenameMode, ResourceLimits, SetAttrsOp, StreamChunk, StreamOptions, SyncMode, Target,
-        VResult, Vfsi, VfsiExt, WalkBudget, WalkOptions, WriteOp, WriteOptions,
+        OpenedDir, OpenedFile, PrefetchOptions, PrefetchedFile, ReadOp, ReadOptions, ReadOutput,
+        RemoveMode, RemoveOptions, RenameMode, ResourceLimits, SetAttrsOp, StreamChunk,
+        StreamOptions, SyncMode, Target, VResult, Vfsi, VfsiExt, WalkBudget, WalkOptions, WriteOp,
+        WriteOptions,
     };
 }
 

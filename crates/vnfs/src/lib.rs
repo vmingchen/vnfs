@@ -86,6 +86,7 @@ pub mod posix {
 /// Use [`files::ReplaceOptions`] to request a file sync before publication,
 /// set creation permissions or require an absent destination.
 ///
+/// [`VfsiExt::vprefetch`] keeps metadata for skipped files and reads small files that fit.
 /// [`files::ReadOptions`] limits the total bytes in a read batch.
 /// [`files::StreamOptions`] limits the size of each chunk instead.
 #[cfg_attr(
@@ -105,8 +106,9 @@ pub mod posix {
 #[cfg_attr(feature = "nfs", doc = concat!("\n```no_run\n", include_str!("../examples/stream_file.rs"), "\n```\n"))]
 pub mod files {
     pub use vfsi_core::api::{
-        OpenOptions, ReadOp, ReadOptions, ReadOutput, ReplaceOptions, ResourceLimits, StreamChunk,
-        StreamCompletion, StreamOptions, SyncMode, WriteOp, WriteOptions, WriteOutput,
+        OpenOptions, PrefetchOptions, PrefetchedFile, ReadOp, ReadOptions, ReadOutput,
+        ReplaceOptions, ResourceLimits, StreamChunk, StreamCompletion, StreamOptions, SyncMode,
+        WriteOp, WriteOptions, WriteOutput,
     };
     pub use vfsi_core::{
         AsTarget, Capabilities, CopyOptions, FilesystemStats, FsObjHandle, OpenFlags, OpenOp,

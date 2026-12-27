@@ -543,6 +543,39 @@ pub trait VfsiExt: Vfsi {
         reads::read_each(self, paths, options)
     }
 
+    /// Fetch metadata for every path and contents for regular files that fit.
+    ///
+    /// Admission uses final-component no-follow metadata in input order.
+    /// A skipped file leaves its budget for later files. The subsequent whole-file
+    /// read uses ordinary path semantics and may observe a newer file. Only use
+    /// this optimization when concurrent path replacement is acceptable.
+    fn vprefetch(
+        &self,
+        paths: &[impl AsRef<Path>],
+        options: super::PrefetchOptions,
+    ) -> crate::EachResult<super::PrefetchedFile> {
+        let attrs = self.vattrs_each(paths, super::AttrsOptions::nofollow(options.fields()))?;
+        let slots = crate::internal::vec_result_slots(Ok(attrs), paths.len());
+        super::prefetch::read(self, paths.iter().map(AsRef::as_ref).zip(slots), options)
+    }
+
+    /// Prefetch from directory entries without querying metadata again.
+    ///
+    /// The supplied entries determine admission. Request mode, size and any
+    /// additional fields when listing. Entries without a size are skipped.
+    /// The same path replacement considerations as [`Self::vprefetch`] apply.
+    fn vprefetch_entries(
+        &self,
+        entries: &[super::DirEntry],
+        options: super::PrefetchOptions,
+    ) -> crate::EachResult<super::PrefetchedFile> {
+        super::prefetch::read(
+            self,
+            entries.iter().map(|e| (e.path(), Ok(e.attrs().clone()))),
+            options,
+        )
+    }
+
     /// Read multiple complete files under a shared byte budget.
     ///
     /// The limit applies to all files combined. The same error handling as

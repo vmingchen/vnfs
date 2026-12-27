@@ -426,3 +426,44 @@ fn peak_releases_consumed_entries_and_totals_remain_independent() {
     assert_eq!(seen, [Path::new("/"), Path::new("/a")]);
     assert_eq!(failed, [(Path::new("/a").to_owned(), 1)]);
 }
+
+#[test]
+fn prefetch_preserves_skips_duplicates_and_independent_failures() {
+    use vnfs::{directory::Attributes, files::PrefetchOptions};
+    let tmp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(tmp.path()).unwrap();
+    fs.write("/a", b"hi").unwrap();
+    fs.write("/big", b"large").unwrap();
+    fs.write("/empty", b"").unwrap();
+    std::os::unix::fs::symlink("a", tmp.path().join("link")).unwrap();
+    let opts = PrefetchOptions::new()
+        .with_max_bytes_per_file(2)
+        .with_max_total_bytes(4)
+        .with_fields(Attributes::MTIME);
+    let paths = ["/big", "/a", "/missing", "/link", "/a", "/a", "/empty", "/"];
+    let files = fs.vprefetch(&paths, opts).unwrap();
+    assert_eq!(files.len(), paths.len());
+    let file = |i: usize| files[i].as_ref().unwrap();
+    assert_eq!(file(0).attrs.len(), Some(5));
+    file(0).attrs.require(Attributes::MTIME).unwrap();
+    assert!(file(0).data.is_none());
+    assert_eq!(file(1).data.as_deref(), Some(b"hi".as_slice()));
+    assert!(files[2].is_err());
+    assert!(file(3).attrs.is_symlink() && file(3).data.is_none());
+    assert_eq!(file(4).data, file(1).data);
+    assert!(file(5).data.is_none());
+    assert_eq!(file(6).data, Some(vec![]));
+    assert!(file(7).attrs.is_dir() && file(7).data.is_none());
+    let entries = fs
+        .list_with("/", Attributes::MODE | Attributes::SIZE)
+        .unwrap();
+    std::fs::remove_file(tmp.path().join("a")).unwrap();
+    let fetched = fs.vprefetch_entries(&entries, opts).unwrap();
+    for (entry, outcome) in entries.iter().zip(fetched) {
+        if entry.path() == Path::new("/a") {
+            assert!(outcome.is_err());
+        } else if entry.path() == Path::new("/empty") {
+            assert_eq!(outcome.unwrap().data, Some(vec![]));
+        }
+    }
+}
