@@ -28,6 +28,77 @@ pub fn copy_to_writer(
     Ok(written[0])
 }
 
+/// Copy to lazily opened, caller-defined destinations in bounded groups.
+///
+/// `open(index)` is called at most once per input, after readable data or
+/// successful completion of an empty source. Up to 32 writers are retained.
+/// `finish(index, writer)` receives each owned writer after its source group
+/// succeeds, stopping at the first open or finish failure. Flush buffered
+/// writers there if needed. Calls can interleave and
+/// are not atomic. On failure unfinished writers are dropped, potentially
+/// with partial output. Native fallback is safe only before the first open.
+///
+/// Both callbacks and returned errors use the original input indices.
+pub fn copy_with_writers<W: Write>(
+    source: &impl Vfsi,
+    paths: &[impl AsRef<Path>],
+    options: impl Into<WriterCopyOptions>,
+    open: impl Fn(usize) -> IoResult<W>,
+    mut finish: impl FnMut(usize, W) -> IoResult<()>,
+) -> crate::VResult<Vec<u64>> {
+    let options = options.into();
+    let capacity = options.round_robin_bytes.map_or(32, |budget| {
+        writer_capacity(
+            options.stream,
+            budget.get().min(source.limits().max_read_bytes()),
+        )
+    });
+    let mut lengths = Vec::with_capacity(paths.len());
+    for group in paths.chunks(capacity) {
+        let base = lengths.len();
+        let mut writers: Vec<_> = (base..base + group.len())
+            .map(|index| LazyWriter {
+                index,
+                open: &open,
+                writer: None,
+            })
+            .collect();
+        let copied = copy_to_writers(source, group, &mut writers, options)
+            .map_err(|e| e.map_index(|i| base + i))?;
+        for writer in writers {
+            let index = writer.index;
+            let owned = match writer.writer {
+                Some(writer) => writer,
+                None => open(index).map_err(|e| IndexedError::at(index, e))?,
+            };
+            finish(index, owned).map_err(|e| IndexedError::at(index, e))?;
+        }
+        lengths.extend(copied);
+    }
+    Ok(lengths)
+}
+
+struct LazyWriter<'a, W, F> {
+    index: usize,
+    open: &'a F,
+    writer: Option<W>,
+}
+impl<W: Write, F: Fn(usize) -> IoResult<W>> Write for LazyWriter<'_, W, F> {
+    fn write(&mut self, data: &[u8]) -> IoResult<usize> {
+        self.write_all(data)?;
+        Ok(data.len())
+    }
+    fn write_all(&mut self, data: &[u8]) -> IoResult<()> {
+        if self.writer.is_none() {
+            self.writer = Some((self.open)(self.index)?);
+        }
+        self.writer.as_mut().unwrap().write_all(data)
+    }
+    fn flush(&mut self) -> IoResult<()> {
+        self.writer.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
+
 /// Scheduling for [copy_to_writers]; ordered streaming is the default.
 ///
 /// Existing [StreamOptions] values convert to ordered writer copies.
@@ -188,6 +259,10 @@ fn copy_to_writers_ordered<W: Write>(
     Ok(())
 }
 
+fn writer_capacity(options: StreamOptions, budget: usize) -> usize {
+    (budget / options.chunk_size()).clamp(1, 32)
+}
+
 // This engine uses the portable vector operations, so backend implementations
 // keep their existing ordered stream/cancellation contracts.
 fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
@@ -204,7 +279,7 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
         ));
     };
     let chunk = options.chunk_size().min(budget.get());
-    let capacity = (budget.get() / chunk).clamp(1, 32);
+    let capacity = writer_capacity(options, budget.get());
     let reads = ReadOptions::new().with_max_total_bytes(budget);
     let mut written = vec![0u64; paths.len()];
 

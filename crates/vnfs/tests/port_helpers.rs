@@ -867,3 +867,37 @@ fn operand_paths_keep_raw_spelling_and_final_symlink_policy() {
         assert!(paths.render(Path::new(path)).is_err());
     }
 }
+
+#[test]
+fn lazy_writers_create_empty_outputs_and_retain_global_indices_without_replay() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("data"), b"x").unwrap();
+    std::fs::write(root.path().join("empty"), b"").unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    for options in [
+        WriterCopyOptions::new(),
+        WriterCopyOptions::new().with_round_robin(std::num::NonZeroUsize::new(1).unwrap()),
+    ] {
+        let opened = std::cell::RefCell::new(Vec::new());
+        let open = |i: usize| {
+            opened.borrow_mut().push(i);
+            if i == 33 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(Vec::<u8>::new())
+        };
+        let mut finished = Vec::new();
+        let result = copy_with_writers(&fs, &["empty", "data"], options, open, |i, w| {
+            finished.push((i, w));
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), [0, 1]);
+        assert_eq!(finished, [(0, Vec::new()), (1, b"x".to_vec())]);
+        opened.borrow_mut().clear();
+        assert!(copy_with_writers(&fs, &["missing"], options, open, |_, _| Ok(())).is_err());
+        assert!(opened.borrow().is_empty());
+        let err = copy_with_writers(&fs, &["data"; 34], options, open, |_, _| Ok(())).unwrap_err();
+        assert_eq!(err.index(), Some(33));
+        assert_eq!(*opened.borrow(), (0..34).collect::<Vec<_>>());
+    }
+}
