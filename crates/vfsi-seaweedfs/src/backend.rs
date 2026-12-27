@@ -288,80 +288,76 @@ impl VectorBackend for SeaweedFs {
         if page_size == 0 {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let path = self.path(dir)?;
-        // The filer resolves literal keys and does not expand symlinks. Never
-        // substitute the target of a link, even when ordinary lookup permits it.
         self.sync_cache();
-        let count = page_size.min(512);
-        // The portable visitor starts with a one-entry probe. Amortize that
-        // round trip over a bounded filer page, retaining only projected rows.
-        let mut state = if let Some(cursor) = cursor {
-            let state = cursor.into_state::<Cursor>()?;
-            if path != state.path {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-            state
-        } else {
-            Cursor {
-                path: path.clone(),
-                pending: Default::default(),
-                index: 0,
-                after: Some(String::new()),
-            }
-        };
-        if state.index == state.pending.len() {
-            let after = state.after.take().ok_or(ErrorKind::InvalidInput)?;
-            let first = after.is_empty();
-            // Keep the public page small while amortizing metadata RPCs.
-            // Fetch one lookahead row to distinguish a complete listing.
-            let fetch = if max_entries == 0 {
-                1024
-            } else {
-                max_entries.clamp(1, 1024)
-            };
-            let limit = fetch as u32 + 1;
-            let cached = if first {
-                self.cache.as_mut().and_then(|c| c.listing(&path))
-            } else {
-                None
-            };
-            state.pending = if let Some(rows) = cached {
-                metrics::count(&self.remote.metrics, |c| &c.listing_hits);
-                rows
-            } else {
-                let mut rows = self.driver.run(async {
-                    let rows = self.remote.list(&path, after, limit).await?;
-                    // An empty ListEntries reply can also indicate a missing directory.
-                    if first && rows.is_empty() {
-                        self.remote.check_directory(&path).await?;
-                    }
-                    Ok(rows)
-                })?;
-                if rows.len() > fetch {
-                    rows.pop();
-                    state.after = Some(rows.last().unwrap().name.clone());
-                } else if first && self.cache.is_some() {
-                    rows.shrink_to_fit();
-                }
-                let rows = Arc::new(rows);
-                if first
-                    && state.after.is_none()
-                    && let Some(cache) = &mut self.cache
-                {
-                    cache.store_listing(&path, &rows);
-                }
-                rows
-            };
-            state.index = 0;
-        }
-        let end = (state.index + count).min(state.pending.len());
-        let attrs = listing_attrs(dir, masks, &state.pending[state.index..end])?;
-        state.index = end;
-        let next = (state.index < state.pending.len() || state.after.is_some())
-            .then(|| DirPageCursor::new(state));
-        Ok((attrs, next))
+        let state = self.prepare_page(dir, cursor)?;
+        let page = self.driver.run(state.fetch(&self.remote, max_entries))?;
+        self.finish_page(dir, masks, page_size, page)
     }
 
+    fn directory_page_batch_size(&self) -> usize {
+        self.remote.policy.concurrency.min(32)
+    }
+
+    fn vlistdir_pages_impl(
+        &mut self,
+        dirs: &[&Path],
+        masks: AttrMask,
+        cursors: Vec<Option<DirPageCursor>>,
+        page_size: usize,
+        max_entries: usize,
+        symlinks: DirectorySymlinkPolicy,
+    ) -> EachResult<BackendDirectoryPage> {
+        use futures_util::{StreamExt, stream};
+        if dirs.len() != cursors.len() || page_size == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if dirs.len() <= 1 {
+            return helpers::vlistdir_pages_impl_default(
+                self,
+                dirs,
+                masks,
+                cursors,
+                page_size,
+                max_entries,
+                symlinks,
+            );
+        }
+        self.sync_cache();
+        let width = self.directory_page_batch_size();
+        let states: Vec<_> = dirs
+            .iter()
+            .zip(cursors)
+            .map(|(dir, cursor)| self.prepare_page(dir, cursor))
+            .collect();
+        // Keep the immutable transport borrowed during I/O. Apply cache updates
+        // in operand order once all sibling results have been received.
+        let remote = &self.remote;
+        let pages = self.driver.run(async {
+            Ok(stream::iter(states)
+                .map(|state| async move { state?.fetch(remote, max_entries).await })
+                .buffered(width)
+                .collect::<Vec<_>>()
+                .await)
+        })?;
+        Ok(dirs
+            .iter()
+            .zip(pages)
+            .map(|(dir, page)| {
+                page.and_then(|page| self.finish_page(dir, masks, page_size, page))
+                    .map(|(entries, next)| {
+                        let children = (0..entries.len()).map(|_| None).collect();
+                        (entries, next, children)
+                    })
+                    .map_err(|error| {
+                        if vfsi_core::transport_kind(&error).is_some() {
+                            vfsi_core::OpError::unknown(error, None)
+                        } else {
+                            failed(error)
+                        }
+                    })
+            })
+            .collect())
+    }
     fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> EachResult<()> {
         Ok(dirs
             .iter()
@@ -432,7 +428,79 @@ fn listing_attrs(dir: &Path, masks: AttrMask, entries: &[Entry]) -> IoResult<Vec
         .collect::<IoResult<Vec<_>>>()
 }
 
+impl Cursor {
+    async fn fetch(mut self, remote: &Remote, max_entries: usize) -> IoResult<(Self, bool)> {
+        if self.index < self.pending.len() || self.after.is_none() {
+            return Ok((self, false));
+        }
+        let after = self.after.take().unwrap();
+        let first = after.is_empty();
+        // A bounded lookahead amortizes one-entry probes while distinguishing
+        // complete directories from listings needing a continuation.
+        let fetch = if max_entries == 0 {
+            1024
+        } else {
+            max_entries.min(1024)
+        };
+        let mut rows = remote.list(&self.path, after, fetch as u32 + 1).await?;
+        if first && rows.is_empty() {
+            remote.check_directory(&self.path).await?;
+        }
+        if rows.len() > fetch {
+            rows.pop();
+            self.after = Some(rows.last().unwrap().name.clone());
+        }
+        let complete = first && self.after.is_none();
+        if complete && remote.cache.is_some() {
+            rows.shrink_to_fit();
+        }
+        self.pending = Arc::new(rows);
+        self.index = 0;
+        Ok((self, complete))
+    }
+}
+
 impl SeaweedFs {
+    fn prepare_page(&mut self, dir: &Path, cursor: Option<DirPageCursor>) -> IoResult<Cursor> {
+        // Filer keys are literal. A link is never expanded on descent.
+        let path = self.path(dir)?;
+        if let Some(cursor) = cursor {
+            let state = cursor.into_state::<Cursor>()?;
+            if state.path != path {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            return Ok(state);
+        }
+        let cached = self.cache.as_mut().and_then(|cache| cache.listing(&path));
+        if cached.is_some() {
+            metrics::count(&self.remote.metrics, |m| &m.listing_hits);
+        }
+        Ok(Cursor {
+            path,
+            after: cached.is_none().then(String::new),
+            pending: cached.unwrap_or_default(),
+            index: 0,
+        })
+    }
+
+    fn finish_page(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        page_size: usize,
+        (mut state, complete): (Cursor, bool),
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        if complete && let Some(cache) = &mut self.cache {
+            cache.store_listing(&state.path, &state.pending);
+        }
+        let end = (state.index + page_size.min(512)).min(state.pending.len());
+        let attrs = listing_attrs(dir, masks, &state.pending[state.index..end])?;
+        state.index = end;
+        let next = (state.index < state.pending.len() || state.after.is_some())
+            .then(|| DirPageCursor::new(state));
+        Ok((attrs, next))
+    }
+
     fn read_ranges(&mut self, reads: &[ReadOp]) -> EachResult<ReadOutput> {
         let objects = self.objects(Use::Read, reads.iter().map(|r| &r.file))?;
         // Only cursor-relative reads depend on earlier successful results.

@@ -1104,3 +1104,39 @@ fn tree_preflight_bypasses_stale_metadata() -> Result {
     other.remove_tree(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn vector_pages_preserve_errors_duplicate_roots_and_continuations() -> Result {
+    let (fs, root) = fixture("pages");
+    let full = format!("{root}/full");
+    let empty = format!("{root}/empty");
+    fs.vmkdir(&[&full, &empty])?;
+    fs.vwrite(&[(format!("{full}/a"), b"1"), (format!("{full}/b"), b"2")])?;
+    assert!(fs.directory_page_batch_size()? > 1);
+    let rows = fs.vlist_each(
+        &[&full, &format!("{root}/missing"), &empty, &full],
+        ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN),
+    )?;
+    assert_eq!(rows.len(), 4);
+    for index in [0, 3] {
+        let names = rows[index]
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.path().to_path_buf())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["a", "b"].map(|n| std::path::Path::new(&full).join(n))
+        );
+    }
+    assert_eq!(
+        rows[1].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+    assert!(rows[2].as_ref().unwrap().entries.is_empty());
+    fs.remove_tree(root)?;
+    Ok(())
+}
