@@ -33,8 +33,10 @@ static bool list_one(const char *name, const struct vfsi_attrs *attrs, void *use
 }
 
 static bool list_one_indexed(size_t index, const char *dir, const char *name,
-                             const struct vfsi_attrs *attrs, void *userdata)
+                             const struct vfsi_attrs *attrs, const struct vfsi_object_id *id,
+                             struct vfsi_dir_cursor *child, void *userdata)
 {
+    assert(!id && !child);
     (void)dir;
     return index == 0 && list_one(name, attrs, userdata);
 }
@@ -44,7 +46,7 @@ int main(int argc, char **argv)
     vfsi_dynamic_api dynamic_api;
     if (vfsi_dynamic_load(&dynamic_api, RTLD_DEFAULT) != 0 ||
         dynamic_api.abi_version == NULL || dynamic_api.free == NULL ||
-        dynamic_api.dummy_open_mount == NULL)
+        dynamic_api.local_open_mount == NULL)
         return 2;
 
     bool smb = (argc == 4 || argc == 7) && strcmp(argv[1], "--smb") == 0;
@@ -81,7 +83,7 @@ int main(int argc, char **argv)
             perror("create smoke-test root");
             return 1;
         }
-        rc = vfsi_dummy_open(argv[1], &fs);
+        rc = vfsi_local_open(argv[1], &fs);
     }
     if (rc != 0 || fs == NULL) {
         fprintf(stderr, "%s open failed: %d\n", backend, rc);
@@ -197,7 +199,7 @@ int main(int argc, char **argv)
         struct vfsi_listing_options options = {
             .max_entries = 2, .max_path_bytes = 4096, .attributes = VFSI_ATTR_SIZE};
         struct vfsi_listing_result result;
-        rc = vfsi_listdirs(fs, dirs, 1, &options, list_one_indexed, &seen, &result);
+        rc = vfsi_vlist(fs, dirs, NULL, 1, &options, 0, list_one_indexed, &seen, &result);
         if (rc == 0 && (result.completion != 1 || result.delivered != 1))
             return 1;
     } else {

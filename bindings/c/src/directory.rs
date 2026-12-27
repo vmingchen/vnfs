@@ -19,18 +19,11 @@ pub struct vfsi_dir_cursor {
     state: Option<DirPageCursor>,
 }
 
-pub type vfsi_indexed_listdir_cursor_cb = Option<
-    unsafe extern "C" fn(
-        usize,
-        *const c_char,
-        *const c_char,
-        *const vfsi_attrs,
-        *mut vfsi_dir_cursor,
-        *mut c_void,
-    ) -> bool,
->;
-
-pub type vfsi_indexed_listdir_cursor_ids_cb = Option<
+/// Request a borrowed identity with each row.
+pub const VFSI_LIST_IDENTITIES: u32 = 1;
+/// Transfer child directory seeds for later descent.
+pub const VFSI_LIST_CHILDREN: u32 = 2;
+pub type vfsi_vlist_cb = Option<
     unsafe extern "C" fn(
         usize,
         *const c_char,
@@ -80,63 +73,62 @@ struct Row {
 /// Every non-null child passed to the callback transfers ownership to it,
 /// including when it returns false. Retain admitted directories for later
 /// descent; free excluded/unused children. Undelivered children are freed by
-/// this function. Completion/cancellation match vfsi_listdirs. The callback
-/// runs outside the backend lock and may call other filesystem operations.
+/// this function. The callback runs outside backend locks. False stops the
+/// entire cohort successfully, with stopped status even for empty directories.
+/// Pass null cursors for path-only listings (duplicates count towards quotas).
+/// Supply a writable array of at most VFSI_DIRECTORY_COHORT_MAX slots to use
+/// or request seeds. Flags independently request identities and child seeds.
+/// Unrequested callback fields are null. Missing required attributes or
+/// identities fail before any callback.
 ///
 /// # Safety
-/// The vfsi_listdirs pointer contract applies. cursors and results hold count
-/// exclusive elements, disjoint from each other and all other inputs. count
-/// is at most VFSI_DIRECTORY_COHORT_MAX. Callback strings/attrs are borrowed
-/// only during the call; child cursors are uniquely owned after delivery.
+/// Supply a live fs, readable options and count NUL-terminated directory
+/// strings in dirs, count exclusive results and, if non-null, count exclusive
+/// cursor slots. Do not mutate arrays or release fs during callbacks. Borrowed
+/// paths, names, attributes and identities expire on callback return.
 #[no_mangle]
-pub unsafe extern "C" fn vfsi_listdirs_from_cursors(
+pub unsafe extern "C" fn vfsi_vlist(
     fs: *mut vfsi_fs,
     dirs: *const *const c_char,
     cursors: *mut *mut vfsi_dir_cursor,
     count: usize,
     options: *const vfsi_listing_options,
-    cb: vfsi_indexed_listdir_cursor_cb,
+    flags: u32,
+    cb: vfsi_vlist_cb,
     userdata: *mut c_void,
     results: *mut vfsi_listing_result,
 ) -> c_int {
     let Some(cb) = cb else { return libc::EINVAL };
-    // SAFETY: forwards the caller-owned pointer and ownership contract.
-    unsafe {
-        cursor_snapshot::<false>(
-            fs,
-            dirs,
-            cursors,
-            count,
-            options,
-            |index, dir, name, attrs, _, child| cb(index, dir, name, attrs, child, userdata),
-            results,
-        )
+    if flags & !(VFSI_LIST_IDENTITIES | VFSI_LIST_CHILDREN) != 0
+        || (cursors.is_null() && flags & VFSI_LIST_CHILDREN != 0)
+    {
+        return libc::EINVAL;
     }
-}
-
-/// Retained cursor listings with attributes and scoped identity from the same
-/// READDIR observation. No extra GETATTR pass is performed. Unsupported
-/// identities fail before callbacks.
-///
-/// # Safety
-/// The vfsi_listdirs_from_cursors contract applies, including unconditional
-/// ownership transfer of delivered children. Identity pointers are borrowed
-/// only during their callback; copy the value before returning.
-#[no_mangle]
-pub unsafe extern "C" fn vfsi_listdirs_from_cursors_with_ids(
-    fs: *mut vfsi_fs,
-    dirs: *const *const c_char,
-    cursors: *mut *mut vfsi_dir_cursor,
-    count: usize,
-    options: *const vfsi_listing_options,
-    cb: vfsi_indexed_listdir_cursor_ids_cb,
-    userdata: *mut c_void,
-    results: *mut vfsi_listing_result,
-) -> c_int {
-    let Some(cb) = cb else { return libc::EINVAL };
     // SAFETY: forwards the caller-owned pointer and ownership contract.
     unsafe {
-        cursor_snapshot::<true>(
+        if cursors.is_null() {
+            return listing::listdirs_snapshot(
+                fs,
+                dirs,
+                count,
+                options,
+                flags & VFSI_LIST_IDENTITIES != 0,
+                |i, d, n, a, id| {
+                    cb(
+                        i,
+                        d,
+                        n,
+                        a,
+                        id.map_or(std::ptr::null(), |x| x),
+                        std::ptr::null_mut(),
+                        userdata,
+                    )
+                },
+                results,
+            );
+        }
+        cursor_snapshot(
+            flags,
             fs,
             dirs,
             cursors,
@@ -158,7 +150,9 @@ pub unsafe extern "C" fn vfsi_listdirs_from_cursors_with_ids(
     }
 }
 
-unsafe fn cursor_snapshot<const IDS: bool>(
+#[allow(clippy::too_many_arguments)] // Mirrors the public vlist inputs.
+unsafe fn cursor_snapshot(
+    flags: u32,
     fs: *mut vfsi_fs,
     dirs: *const *const c_char,
     cursors: *mut *mut vfsi_dir_cursor,
@@ -200,7 +194,7 @@ unsafe fn cursor_snapshot<const IDS: bool>(
         let fields = match options.requested(required) {
             Ok(fields) => fields,
             Err(code) => return code,
-        } | if IDS {
+        } | if flags & VFSI_LIST_IDENTITIES != 0 {
             AttrMask::identity()
         } else {
             AttrMask::empty()
@@ -246,7 +240,7 @@ unsafe fn cursor_snapshot<const IDS: bool>(
         }
         // Ordinary cursor users retain the compact Row layout; allocate IDs
         // separately only when the caller requested scoped identities.
-        let mut identities = IDS.then(Vec::new);
+        let mut identities = (flags & VFSI_LIST_IDENTITIES != 0).then(Vec::new);
         let mut names = ListingNames::default();
         let snapshot = (|| -> IoResult<Vec<Row>> {
             let mut backend = lock_or_io(&fs.fs)?;
@@ -300,13 +294,15 @@ unsafe fn cursor_snapshot<const IDS: bool>(
                         if let Some(ids) = &mut identities {
                             ids.push(vfsi_object_id::from_attrs(fs.namespace_id, &attrs)?);
                         }
-                        let child = (attrs.ftype == vfsi_sync::VfType::Directory).then(|| {
-                            Box::new(vfsi_dir_cursor {
-                                owner: Arc::clone(&fs.cursor_owner),
-                                path: path.to_path_buf(),
-                                state: child,
-                            })
-                        });
+                        let child = (flags & VFSI_LIST_CHILDREN != 0
+                            && attrs.ftype == vfsi_sync::VfType::Directory)
+                            .then(|| {
+                                Box::new(vfsi_dir_cursor {
+                                    owner: Arc::clone(&fs.cursor_owner),
+                                    path: path.to_path_buf(),
+                                    state: child,
+                                })
+                            });
                         rows.push(Row {
                             index,
                             name,
@@ -375,6 +371,7 @@ mod tests {
         dir: *const c_char,
         name: *const c_char,
         _: *const vfsi_attrs,
+        _: *const vfsi_object_id,
         child: *mut vfsi_dir_cursor,
         data: *mut c_void,
     ) -> bool {
@@ -413,7 +410,7 @@ mod tests {
         // SAFETY: run_kind owns the exclusive callback data.
         unsafe { &mut *data.cast::<Rows>() }.ids.push(*id);
         // SAFETY: forwarding the API's borrowed inputs and uniquely owned child.
-        unsafe { collect(index, dir, name, attrs, child, data) }
+        unsafe { collect(index, dir, name, attrs, std::ptr::null(), child, data) }
     }
     fn options(max_entries: usize, max_path_bytes: usize) -> vfsi_listing_options {
         vfsi_listing_options {
@@ -459,23 +456,25 @@ mod tests {
         // SAFETY: the fixture owns the live handle, paths, cursor slots, and result storage.
         let status = unsafe {
             if identities {
-                vfsi_listdirs_from_cursors_with_ids(
+                vfsi_vlist(
                     fs,
                     pointers.as_ptr(),
                     cursors.as_mut_ptr(),
                     paths.len(),
                     &options,
+                    VFSI_LIST_CHILDREN | VFSI_LIST_IDENTITIES,
                     Some(collect_ids),
                     rows as *mut _ as *mut c_void,
                     results.as_mut_ptr(),
                 )
             } else {
-                vfsi_listdirs_from_cursors(
+                vfsi_vlist(
                     fs,
                     pointers.as_ptr(),
                     cursors.as_mut_ptr(),
                     paths.len(),
                     &options,
+                    VFSI_LIST_CHILDREN,
                     Some(collect),
                     rows as *mut _ as *mut c_void,
                     results.as_mut_ptr(),
@@ -545,16 +544,6 @@ mod tests {
 
     #[test]
     fn path_and_cursor_listings_share_duplicate_quota_and_completion_rules() {
-        unsafe extern "C" fn legacy(
-            index: usize,
-            dir: *const c_char,
-            name: *const c_char,
-            attrs: *const vfsi_attrs,
-            data: *mut c_void,
-        ) -> bool {
-            // SAFETY: the common fixture owns callback data and all borrowed inputs.
-            unsafe { collect(index, dir, name, attrs, std::ptr::null_mut(), data) }
-        }
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("root")).unwrap();
         for name in ["a", "b"] {
@@ -566,6 +555,26 @@ mod tests {
             CString::new("/mount/root").unwrap(),
         ];
         let pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
+        for flags in [VFSI_LIST_CHILDREN, u32::MAX] {
+            let mut results = [vfsi_listing_result::default(); 2];
+            let mut rows = Rows::default();
+            rows.fs = fs;
+            // SAFETY: both directory operands and the output slots are live.
+            let rc = unsafe {
+                vfsi_vlist(
+                    fs,
+                    pointers.as_ptr(),
+                    std::ptr::null_mut(),
+                    2,
+                    &options(4, 28),
+                    flags,
+                    Some(collect),
+                    (&mut rows as *mut Rows).cast(),
+                    results.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, libc::EINVAL);
+        }
         for (entries, bytes, expected) in [
             (4, 28, 0),
             (3, usize::MAX, libc::EFBIG),
@@ -579,12 +588,14 @@ mod tests {
             let mut old_results = [vfsi_listing_result::default(); 2];
             // SAFETY: the fixture owns the handle, inputs, callback data and two output slots.
             let old_status = unsafe {
-                vfsi_listdirs(
+                vfsi_vlist(
                     fs,
                     pointers.as_ptr(),
+                    std::ptr::null_mut(),
                     2,
                     &limits,
-                    Some(legacy),
+                    0,
+                    Some(collect),
                     &mut old_rows as *mut _ as *mut c_void,
                     old_results.as_mut_ptr(),
                 )

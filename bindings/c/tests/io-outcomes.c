@@ -17,7 +17,7 @@
 #endif
 
 struct operations {
-    int (*dummy_open)(const char *, struct vfsi_fs **);
+    int (*local_open)(const char *, struct vfsi_fs **);
     int (*nfs_open_minor)(const char *, uint32_t, struct vfsi_fs **);
     int (*open)(struct vfsi_fs *, const char *, int, uint32_t);
     int (*close)(struct vfsi_fs *, int);
@@ -278,14 +278,14 @@ int main(int argc, char **argv)
         posix(argv[3], path);
     } else {
         struct operations ops;
-        RESOLVE(dummy_open); RESOLVE(nfs_open_minor); RESOLVE(open);
+        RESOLVE(local_open); RESOLVE(nfs_open_minor); RESOLVE(open);
         RESOLVE(close); RESOLVE(remove);
         struct vfsi_fs *fs = NULL;
         if (nfs) {
             assert(ops.nfs_open_minor(argv[3], minor, &fs) == 0);
         } else {
             assert(argc == 4 && strcmp(argv[2], "local") == 0);
-            assert(ops.dummy_open(argv[3], &fs) == 0);
+            assert(ops.local_open(argv[3], &fs) == 0);
         }
         assert(fs);
         const char *mode = getenv("VFSI_OUTCOME_FAULT");

@@ -95,10 +95,10 @@ pub(super) fn make_fs(
 /// All pointers, buffers and callbacks must satisfy the module-level C
 /// pointer contract for their documented lengths and the full call duration.
 #[no_mangle]
-pub unsafe extern "C" fn vfsi_dummy_open(root: *const c_char, out: *mut *mut vfsi_fs) -> c_int {
+pub unsafe extern "C" fn vfsi_local_open(root: *const c_char, out: *mut *mut vfsi_fs) -> c_int {
     // SAFETY: forward the caller's pointers under the same contract. The
     // default roots are static C strings. The mounted constructor guards panics.
-    unsafe { vfsi_dummy_open_mount(root, c"/".as_ptr(), out) }
+    unsafe { vfsi_local_open_mount(root, c"/".as_ptr(), out) }
 }
 
 /// Create a local-directory vfsi backend rooted at `root`, treating
@@ -110,7 +110,7 @@ pub unsafe extern "C" fn vfsi_dummy_open(root: *const c_char, out: *mut *mut vfs
 /// All pointers, buffers and callbacks must satisfy the module-level C
 /// pointer contract for their documented lengths and the full call duration.
 #[no_mangle]
-pub unsafe extern "C" fn vfsi_dummy_open_mount(
+pub unsafe extern "C" fn vfsi_local_open_mount(
     root: *const c_char,
     mountpoint: *const c_char,
     out: *mut *mut vfsi_fs,

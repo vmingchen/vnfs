@@ -88,6 +88,8 @@ fn indexed_listing_allocation_profile() {
         _: *const c_char,
         _: *const c_char,
         _: *const vfsi_attrs,
+        _: *const vfsi_object_id,
+        _: *mut vfsi_dir_cursor,
         data: *mut c_void,
     ) -> bool {
         // SAFETY: data points to the exclusive count for the synchronous call.
@@ -97,11 +99,13 @@ fn indexed_listing_allocation_profile() {
     REQUESTS.with(|counts| counts.set((true, 0, 0)));
     // SAFETY: filesystem, arrays, callback count, and strings stay live and exclusive.
     let status = unsafe {
-        vfsi_listdirs(
+        vfsi_vlist(
             fs,
             pointers.as_ptr(),
+            std::ptr::null_mut(),
             pointers.len(),
             &options,
+            0,
             Some(count),
             (&mut delivered as *mut usize).cast(),
             results.as_mut_ptr(),

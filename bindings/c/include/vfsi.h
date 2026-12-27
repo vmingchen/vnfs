@@ -190,6 +190,16 @@
 #define VFSI_DIRECTORY_COHORT_MAX 32
 
 /**
+ * Request a borrowed identity with each row.
+ */
+#define VFSI_LIST_IDENTITIES 1
+
+/**
+ * Transfer child directory seeds for later descent.
+ */
+#define VFSI_LIST_CHILDREN 2
+
+/**
  * Opaque, uniquely owned directory seed. Free unused seeds with
  * vfsi_dir_cursor_free. Seeds preserve native parent identity when supported.
  */
@@ -304,12 +314,13 @@ typedef struct vfsi_listing_options {
   uint32_t optional_attributes;
 } vfsi_listing_options;
 
-typedef bool (*vfsi_indexed_listdir_cursor_cb)(size_t,
-                                               const char*,
-                                               const char*,
-                                               const struct vfsi_attrs*,
-                                               struct vfsi_dir_cursor*,
-                                               void*);
+typedef bool (*vfsi_vlist_cb)(size_t,
+                              const char*,
+                              const char*,
+                              const struct vfsi_attrs*,
+                              const struct vfsi_object_id*,
+                              struct vfsi_dir_cursor*,
+                              void*);
 
 /**
  * Check completion against VFSI_LISTING_COMPLETE. Empty directories are explicitly
@@ -320,31 +331,10 @@ typedef struct vfsi_listing_result {
   size_t delivered;
 } vfsi_listing_result;
 
-typedef bool (*vfsi_indexed_listdir_cursor_ids_cb)(size_t,
-                                                   const char*,
-                                                   const char*,
-                                                   const struct vfsi_attrs*,
-                                                   const struct vfsi_object_id*,
-                                                   struct vfsi_dir_cursor*,
-                                                   void*);
-
 /**
  * Borrowed server endpoint, export root and local mount point, respectively.
  */
 typedef void (*vfsi_nfs_mount_cb)(const char*, const char*, const char*, void*);
-
-typedef bool (*vfsi_indexed_listdir_cb)(size_t,
-                                        const char*,
-                                        const char*,
-                                        const struct vfsi_attrs*,
-                                        void*);
-
-typedef bool (*vfsi_indexed_listdir_ids_cb)(size_t,
-                                            const char*,
-                                            const char*,
-                                            const struct vfsi_attrs*,
-                                            const struct vfsi_object_id*,
-                                            void*);
 
 /**
  * Resource policy for an incremental tree traversal. Zero is a zero limit,
@@ -532,42 +522,29 @@ void vfsi_dir_cursor_free(struct vfsi_dir_cursor *cursor);
  * Every non-null child passed to the callback transfers ownership to it,
  * including when it returns false. Retain admitted directories for later
  * descent; free excluded/unused children. Undelivered children are freed by
- * this function. Completion/cancellation match vfsi_listdirs. The callback
- * runs outside the backend lock and may call other filesystem operations.
+ * this function. The callback runs outside backend locks. False stops the
+ * entire cohort successfully, with stopped status even for empty directories.
+ * Pass null cursors for path-only listings (duplicates count towards quotas).
+ * Supply a writable array of at most VFSI_DIRECTORY_COHORT_MAX slots to use
+ * or request seeds. Flags independently request identities and child seeds.
+ * Unrequested callback fields are null. Missing required attributes or
+ * identities fail before any callback.
  *
  * # Safety
- * The vfsi_listdirs pointer contract applies. cursors and results hold count
- * exclusive elements, disjoint from each other and all other inputs. count
- * is at most VFSI_DIRECTORY_COHORT_MAX. Callback strings/attrs are borrowed
- * only during the call; child cursors are uniquely owned after delivery.
+ * Supply a live fs, readable options and count NUL-terminated directory
+ * strings in dirs, count exclusive results and, if non-null, count exclusive
+ * cursor slots. Do not mutate arrays or release fs during callbacks. Borrowed
+ * paths, names, attributes and identities expire on callback return.
  */
-int vfsi_listdirs_from_cursors(struct vfsi_fs *fs,
-                               const char *const *dirs,
-                               struct vfsi_dir_cursor **cursors,
-                               size_t count,
-                               const struct vfsi_listing_options *options,
-                               vfsi_indexed_listdir_cursor_cb cb,
-                               void *userdata,
-                               struct vfsi_listing_result *results);
-
-/**
- * Retained cursor listings with attributes and scoped identity from the same
- * READDIR observation. No extra GETATTR pass is performed. Unsupported
- * identities fail before callbacks.
- *
- * # Safety
- * The vfsi_listdirs_from_cursors contract applies, including unconditional
- * ownership transfer of delivered children. Identity pointers are borrowed
- * only during their callback; copy the value before returning.
- */
-int vfsi_listdirs_from_cursors_with_ids(struct vfsi_fs *fs,
-                                        const char *const *dirs,
-                                        struct vfsi_dir_cursor **cursors,
-                                        size_t count,
-                                        const struct vfsi_listing_options *options,
-                                        vfsi_indexed_listdir_cursor_ids_cb cb,
-                                        void *userdata,
-                                        struct vfsi_listing_result *results);
+int vfsi_vlist(struct vfsi_fs *fs,
+               const char *const *dirs,
+               struct vfsi_dir_cursor **cursors,
+               size_t count,
+               const struct vfsi_listing_options *options,
+               uint32_t flags,
+               vfsi_vlist_cb cb,
+               void *userdata,
+               struct vfsi_listing_result *results);
 
 /**
  * Return the ABI version implemented by the loaded library.
@@ -610,7 +587,7 @@ uint64_t vfsi_capabilities(const struct vfsi_fs *fs);
  * All pointers, buffers and callbacks must satisfy the module-level C
  * pointer contract for their documented lengths and the full call duration.
  */
-int vfsi_dummy_open(const char *root, struct vfsi_fs **out);
+int vfsi_local_open(const char *root, struct vfsi_fs **out);
 
 /**
  * Create a local-directory vfsi backend rooted at `root`, treating
@@ -622,7 +599,7 @@ int vfsi_dummy_open(const char *root, struct vfsi_fs **out);
  * All pointers, buffers and callbacks must satisfy the module-level C
  * pointer contract for their documented lengths and the full call duration.
  */
-int vfsi_dummy_open_mount(const char *root, const char *mountpoint, struct vfsi_fs **out);
+int vfsi_local_open_mount(const char *root, const char *mountpoint, struct vfsi_fs **out);
 
 /**
  * Connect to an NFSv4 server at `host` and open the export root.
@@ -723,52 +700,6 @@ int vfsi_smb_open_mount(const char *server,
  * pointer contract for their documented lengths and the full call duration.
  */
 void vfsi_free(struct vfsi_fs *fs);
-
-/**
- * Complete bounded vector listings, with callbacks outside backend locks.
- * Collect the bounded cohort before delivery, so callers may safely fall back
- * on a listing error without mixing a partial snapshot into ordinary scanning.
- * Budgets include duplicate operands. Results are associated with input indices.
- * A false callback stops delivery successfully and is distinguishable from EOF.
- * A callback stop marks the entire cohort stopped, even if an earlier empty
- * directory had no entries to deliver. Requested but absent attributes fail
- * with ENOTSUP before delivery; applications must not fabricate stat values.
- * Operand planning is additionally capped by the default directory entry/path
- * limits, independently of the configured response quotas.
- * Backend first-page fetches use bounded directory cohorts; aggregate quotas
- * and deferred callback delivery span all cohorts, including duplicate inputs.
- *
- * # Safety
- * `fs` must be a live handle. `dirs` and `results` must hold `count` elements,
- * and each directory must be NUL-terminated. `options` must be readable for the
- * call. Callback strings/attributes are borrowed only during the invocation.
- * The callback must not free `fs` or mutate the input/result arrays.
- */
-int vfsi_listdirs(struct vfsi_fs *fs,
-                  const char *const *dirs,
-                  size_t count,
-                  const struct vfsi_listing_options *options,
-                  vfsi_indexed_listdir_cb cb,
-                  void *userdata,
-                  struct vfsi_listing_result *results);
-
-/**
- * Bounded listings with attributes and scoped identity from the same READDIR
- * observation. Unsupported identity fails
- * before any delivery; budgets, cancellation and lock behavior match listdirs.
- * No additional per-entry GETATTR pass is performed.
- *
- * # Safety
- * Same pointer and lifetime contract as vfsi_listdirs. The identity pointer
- * is borrowed only for the callback invocation; copy it before returning.
- */
-int vfsi_listdirs_with_ids(struct vfsi_fs *fs,
-                           const char *const *dirs,
-                           size_t count,
-                           const struct vfsi_listing_options *options,
-                           vfsi_indexed_listdir_ids_cb cb,
-                           void *userdata,
-                           struct vfsi_listing_result *results);
 
 /**
  * Incremental no-follow traversal. Callbacks run outside the filesystem lock.
@@ -1000,14 +931,14 @@ struct vfsi_result vfsi_read_streamv(struct vfsi_fs *fs,
  * Follow the module pointer contract. Provide count input paths and disjoint
  * writable item results. For count zero, paths, results and callback may be null.
  */
-struct vfsi_result vfsi_read_paths_each(struct vfsi_fs *fs,
-                                        const char *const *paths,
-                                        size_t count,
-                                        size_t max_total_bytes,
-                                        size_t max_bytes_per_file,
-                                        vfsi_indexed_read_paths_cb cb,
-                                        void *userdata,
-                                        struct vfsi_result *item_results);
+struct vfsi_result vfsi_vread_each(struct vfsi_fs *fs,
+                                   const char *const *paths,
+                                   size_t count,
+                                   size_t max_total_bytes,
+                                   size_t max_bytes_per_file,
+                                   vfsi_indexed_read_paths_cb cb,
+                                   void *userdata,
+                                   struct vfsi_result *item_results);
 
 /**
  * Independent positioned reads. A successful return means the batch was accepted:

@@ -129,7 +129,7 @@ pub use directory::*;
 mod filesystem;
 mod listing;
 pub use filesystem::{
-    vfsi_abi_version, vfsi_capabilities, vfsi_dummy_open, vfsi_dummy_open_mount, vfsi_free,
+    vfsi_abi_version, vfsi_capabilities, vfsi_free, vfsi_local_open, vfsi_local_open_mount,
     vfsi_nfs_from_mount, vfsi_nfs_minorversion, vfsi_nfs_mount_info, vfsi_nfs_open,
     vfsi_nfs_open_minor, vfsi_nfs_open_mount_export, vfsi_smb_dialect, vfsi_smb_open,
     vfsi_smb_open_mount,
@@ -143,16 +143,13 @@ pub use cache::vfsi_nfs_enable_read_cache;
 mod io;
 mod io_outcomes;
 pub use io::{
-    vfsi_pread, vfsi_preadv, vfsi_pwrite, vfsi_pwritev, vfsi_read_paths_each, vfsi_read_streamv,
+    vfsi_pread, vfsi_preadv, vfsi_pwrite, vfsi_pwritev, vfsi_read_streamv, vfsi_vread_each,
 };
 pub use io_outcomes::{vfsi_preadv_ex, vfsi_pwritev_ex};
 mod namespace;
 #[cfg(test)]
 use filesystem::make_fs;
-pub use listing::{
-    vfsi_listdir, vfsi_listdir_with_limits, vfsi_listdirs, vfsi_listdirs_with_ids, vfsi_listdirv,
-    vfsi_walk,
-};
+pub use listing::{vfsi_listdir, vfsi_listdir_with_limits, vfsi_listdirv, vfsi_walk};
 pub use namespace::{
     vfsi_copy, vfsi_copyv, vfsi_mkdir, vfsi_mkdirv, vfsi_remove, vfsi_removev, vfsi_rename,
     vfsi_renamev,
@@ -556,7 +553,7 @@ fn unit_results(
                     None => true,
                     Some(vfsi_sync::IoProgress::Write { .. }) => operation == "copy",
                     // Whole-file reads discard partial data but preserve the underlying error.
-                    Some(vfsi_sync::IoProgress::Read(_)) => operation == "read_paths_each",
+                    Some(vfsi_sync::IoProgress::Read(_)) => operation == "vread_each",
                     Some(_) => false,
                 };
                 let error = if !valid_progress {
@@ -676,27 +673,6 @@ pub struct vfsi_listing_result {
     pub completion: u32,
     pub delivered: usize,
 }
-pub type vfsi_indexed_listdir_cb = Option<
-    unsafe extern "C" fn(
-        usize,
-        *const c_char,
-        *const c_char,
-        *const vfsi_attrs,
-        *mut c_void,
-    ) -> bool,
->;
-
-pub type vfsi_indexed_listdir_ids_cb = Option<
-    unsafe extern "C" fn(
-        usize,
-        *const c_char,
-        *const c_char,
-        *const vfsi_attrs,
-        *const vfsi_object_id,
-        *mut c_void,
-    ) -> bool,
->;
-
 pub type vfsi_read_stream_cb = Option<
     unsafe extern "C" fn(
         path: *const c_char,

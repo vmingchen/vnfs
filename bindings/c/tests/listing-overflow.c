@@ -17,24 +17,28 @@ static void *symbol(const char *name)
 }
 #define REAL(name) ((__typeof__(&name))symbol(#name))
 uint32_t vfsi_abi_version(void) { return VFSI_ABI_VERSION; }
-int vfsi_dummy_open_mount(const char *root, const char *mount, struct vfsi_fs **out)
-{ return REAL(vfsi_dummy_open_mount)(root, mount, out); }
+int vfsi_local_open_mount(const char *root, const char *mount, struct vfsi_fs **out)
+{ return REAL(vfsi_local_open_mount)(root, mount, out); }
 int vfsi_nfs_open_mount_export(const char *host, const char *root, const char *mount, struct vfsi_fs **out)
 { return REAL(vfsi_nfs_open_mount_export)(host, root, mount, out); }
 void vfsi_free(struct vfsi_fs *fs) { REAL(vfsi_free)(fs); }
 void vfsi_dir_cursor_free(struct vfsi_dir_cursor *c) { REAL(vfsi_dir_cursor_free)(c); }
-struct vfsi_result vfsi_read_paths_each(struct vfsi_fs *fs, const char *const *paths,
+struct vfsi_result vfsi_vread_each(struct vfsi_fs *fs, const char *const *paths,
     size_t count, size_t total, size_t limit, vfsi_indexed_read_paths_cb cb,
     void *data, struct vfsi_result *results)
-{ return REAL(vfsi_read_paths_each)(fs, paths, count, total, limit, cb, data, results); }
+{ return REAL(vfsi_vread_each)(fs, paths, count, total, limit, cb, data, results); }
 
-int vfsi_listdirs_from_cursors_with_ids(struct vfsi_fs *fs, const char *const *dirs,
-    struct vfsi_dir_cursor **seeds, size_t count, const struct vfsi_listing_options *options,
-    vfsi_indexed_listdir_cursor_ids_cb cb, void *data, struct vfsi_listing_result *results)
+int vfsi_vlist(struct vfsi_fs *fs, const char *const *dirs,
+    struct vfsi_dir_cursor **seeds, size_t count, const struct vfsi_listing_options *options, uint32_t flags,
+    vfsi_vlist_cb cb, void *data, struct vfsi_listing_result *results)
 {
+    if (!(flags & VFSI_LIST_IDENTITIES) && options->attributes != VFSI_ATTR_MODE) {
+        fprintf(stderr, "test: rsync listing overflow\n");
+        return options->max_entries < 200001 ? EFBIG : EINVAL;
+    }
     if (options->attributes == VFSI_ATTR_MODE)
-        return REAL(vfsi_listdirs_from_cursors_with_ids)(fs, dirs, seeds, count,
-                                                        options, cb, data, results);
+        return REAL(vfsi_vlist)(fs, dirs, seeds, count,
+                                                        options, flags, cb, data, results);
     struct vfsi_attrs attrs = { .struct_size = sizeof(attrs), .abi_version = VFSI_ABI_VERSION,
                                .returned = VFSI_ATTR_MODE | VFSI_ATTR_FILEID | VFSI_ATTR_BLOCKS | VFSI_ATTR_SIZE,
                                .ftype = 1, .mode = 0100644, .nlink = 1 };
@@ -56,13 +60,4 @@ int vfsi_listdirs_from_cursors_with_ids(struct vfsi_fs *fs, const char *const *d
     }
     for (size_t i = 0; i < count; i++) results[i].completion = VFSI_LISTING_COMPLETE;
     return 0;
-}
-
-int vfsi_listdirs_from_cursors(struct vfsi_fs *fs, const char *const *dirs,
-    struct vfsi_dir_cursor **seeds, size_t count, const struct vfsi_listing_options *options,
-    vfsi_indexed_listdir_cursor_cb cb, void *data, struct vfsi_listing_result *results)
-{
-    (void)fs; (void)dirs; (void)seeds; (void)count; (void)cb; (void)data; (void)results;
-    fprintf(stderr, "test: rsync listing overflow\n");
-    return options->max_entries < 200001 ? EFBIG : EINVAL;
 }

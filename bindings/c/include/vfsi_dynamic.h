@@ -16,30 +16,15 @@ typedef struct vfsi_dynamic_api {
   void *handle;
   uint32_t (*abi_version)(void);
   void (*free)(struct vfsi_fs *);
-  int (*dummy_open_mount)(const char *, const char *, struct vfsi_fs **);
+  int (*local_open_mount)(const char *, const char *, struct vfsi_fs **);
   int (*nfs_open_mount_export)(const char *, const char *, const char *,
                                struct vfsi_fs **);
   int (*nfs_from_mount)(const char *, struct vfsi_fs **);
   int (*nfs_mount_info)(const char *, vfsi_nfs_mount_cb, void *);
   int (*listdir)(struct vfsi_fs *, const char *, vfsi_listdir_cb, void *);
-  int (*listdirs)(struct vfsi_fs *, const char *const *, size_t,
-                  const struct vfsi_listing_options *,
-                  vfsi_indexed_listdir_cb, void *,
-                  struct vfsi_listing_result *);
-  int (*listdirs_with_ids)(struct vfsi_fs *, const char *const *, size_t,
-                           const struct vfsi_listing_options *,
-                           vfsi_indexed_listdir_ids_cb, void *,
-                           struct vfsi_listing_result *);
-  int (*listdirs_from_cursors)(struct vfsi_fs *, const char *const *,
-                                struct vfsi_dir_cursor **, size_t,
-                                const struct vfsi_listing_options *,
-                                vfsi_indexed_listdir_cursor_cb, void *,
-                                struct vfsi_listing_result *);
-  int (*listdirs_from_cursors_with_ids)(struct vfsi_fs *, const char *const *,
-                                         struct vfsi_dir_cursor **, size_t,
-                                         const struct vfsi_listing_options *,
-                                         vfsi_indexed_listdir_cursor_ids_cb, void *,
-                                         struct vfsi_listing_result *);
+  int (*vlist)(struct vfsi_fs *, const char *const *, struct vfsi_dir_cursor **,
+               size_t, const struct vfsi_listing_options *, uint32_t,
+               vfsi_vlist_cb, void *, struct vfsi_listing_result *);
   struct vfsi_result (*preadv_ex)(struct vfsi_fs *, struct vfsi_pread_op *, size_t, struct vfsi_io_result *);
   struct vfsi_result (*pwritev_ex)(struct vfsi_fs *, struct vfsi_pwrite_op *, size_t, struct vfsi_io_result *);
   void (*dir_cursor_free)(struct vfsi_dir_cursor *);
@@ -48,7 +33,7 @@ typedef struct vfsi_dynamic_api {
   struct vfsi_result (*fget_object_id)(struct vfsi_fs *, int, struct vfsi_object_id *);
   struct vfsi_result (*get_object_idv)(struct vfsi_fs *, const struct vfsi_object_id_op *,
                                        size_t, struct vfsi_result *);
-  struct vfsi_result (*read_paths_each)(struct vfsi_fs *, const char *const *, size_t,
+  struct vfsi_result (*vread_each)(struct vfsi_fs *, const char *const *, size_t,
                                         size_t, size_t, vfsi_indexed_read_paths_cb,
                                         void *, struct vfsi_result *);
 } vfsi_dynamic_api;
@@ -61,18 +46,9 @@ static inline int vfsi_validate_listing(const struct vfsi_listing_result *result
          result->delivered == received ? 0 : EIO;
 }
 
-/* Check both halves of the cursor ownership contract before dispatch.
- * Choose a callback signature once, before any entries are delivered. */
+/* Check both halves of the cursor ownership contract before dispatch. */
 static inline bool vfsi_has_directory_cursors(const vfsi_dynamic_api *api) {
-  return api && api->listdirs_from_cursors && api->dir_cursor_free;
-}
-
-static inline bool vfsi_has_directory_cursors_with_ids(const vfsi_dynamic_api *api) {
-  return api && api->listdirs_from_cursors_with_ids && api->dir_cursor_free;
-}
-
-static inline bool vfsi_has_directory_identities(const vfsi_dynamic_api *api) {
-  return api && api->listdirs_with_ids;
+  return api && api->vlist && api->dir_cursor_free;
 }
 
 /* Release uniquely owned seeds from this library, including any left after
@@ -128,19 +104,16 @@ static inline int vfsi_dynamic_load(vfsi_dynamic_api *api, void *handle) {
   if (api->abi_version() != VFSI_ABI_VERSION)
     return EPROTO;
   VFSI_DYNAMIC_SYMBOL(free, 1);
-  VFSI_DYNAMIC_SYMBOL(dummy_open_mount, 0);
+  VFSI_DYNAMIC_SYMBOL(local_open_mount, 0);
   VFSI_DYNAMIC_SYMBOL(nfs_open_mount_export, 0);
   VFSI_DYNAMIC_SYMBOL(nfs_from_mount, 0);
   VFSI_DYNAMIC_SYMBOL(nfs_mount_info, 0);
   VFSI_DYNAMIC_SYMBOL(listdir, 0);
-  VFSI_DYNAMIC_SYMBOL(listdirs, 0);
-  VFSI_DYNAMIC_SYMBOL(listdirs_with_ids, 0);
-  VFSI_DYNAMIC_SYMBOL(listdirs_from_cursors, 0);
-  VFSI_DYNAMIC_SYMBOL(listdirs_from_cursors_with_ids, 0);
+  VFSI_DYNAMIC_SYMBOL(vlist, 0);
   VFSI_DYNAMIC_SYMBOL(dir_cursor_free, 0);
   VFSI_DYNAMIC_SYMBOL(preadv_ex, 0);
   VFSI_DYNAMIC_SYMBOL(pwritev_ex, 0);
-  VFSI_DYNAMIC_SYMBOL(read_paths_each, 0);
+  VFSI_DYNAMIC_SYMBOL(vread_each, 0);
   VFSI_DYNAMIC_SYMBOL(get_object_id, 0);
   VFSI_DYNAMIC_SYMBOL(fget_object_id, 0);
   VFSI_DYNAMIC_SYMBOL(get_object_idv, 0);

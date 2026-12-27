@@ -20,7 +20,7 @@ struct vfsi_attrs {
     uint32_t ctime_nsec;
 };
 extern uint32_t vfsi_abi_version(void);
-extern int vfsi_dummy_open(const char *, struct vfsi_fs **);
+extern int vfsi_local_open(const char *, struct vfsi_fs **);
 extern int vfsi_stat(struct vfsi_fs *, const char *, struct vfsi_attrs *);
 extern void vfsi_free(struct vfsi_fs *);
 #if UINTPTR_MAX == UINT64_MAX
@@ -31,7 +31,7 @@ int main(int argc, char **argv)
 {
     assert(argc == 2 && vfsi_abi_version() == 4);
     struct vfsi_fs *fs = NULL;
-    assert(vfsi_dummy_open(argv[1], &fs) == 0);
+    assert(vfsi_local_open(argv[1], &fs) == 0);
     struct { uint64_t before[8]; struct vfsi_attrs attrs; uint64_t after[8]; } output;
     memset(&output, 0xa5, sizeof(output));
     assert(vfsi_stat(fs, "/input", &output.attrs) == 0);

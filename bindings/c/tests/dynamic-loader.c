@@ -26,7 +26,7 @@ static void library_free(struct vfsi_fs *fs)
     (void)fs;
 }
 
-static int library_dummy_open_mount(const char *root, const char *mount,
+static int library_local_open_mount(const char *root, const char *mount,
                                   struct vfsi_fs **out)
 {
     (void)root;
@@ -62,9 +62,9 @@ static void *fixture_dlsym(void *handle, const char *name)
         void (*function)(struct vfsi_fs *) = library_free;
         RETURN_SYMBOL(function);
     }
-    if (strcmp(name, "vfsi_dummy_open_mount") == 0 && fixture == OPTIONAL_PRESENT) {
+    if (strcmp(name, "vfsi_local_open_mount") == 0 && fixture == OPTIONAL_PRESENT) {
         int (*function)(const char *, const char *, struct vfsi_fs **) =
-            library_dummy_open_mount;
+            library_local_open_mount;
         RETURN_SYMBOL(function);
     }
     if (strcmp(name, "vfsi_preadv_ex") == 0 && fixture == OPTIONAL_PRESENT) {
@@ -105,16 +105,14 @@ int main(void)
     assert(vfsi_dynamic_load(&api, RTLD_DEFAULT) == 0);
     assert(api.handle == RTLD_DEFAULT);
     assert(api.abi_version == library_version && api.free == library_free);
-    assert(api.dummy_open_mount == NULL && api.nfs_open_mount_export == NULL);
+    assert(api.local_open_mount == NULL && api.nfs_open_mount_export == NULL);
     assert(api.preadv_ex == NULL && api.pwritev_ex == NULL);
-    assert(api.nfs_from_mount == NULL && api.listdir == NULL && api.listdirs == NULL);
-    assert(api.listdirs_from_cursors_with_ids == NULL && api.dir_cursor_free == NULL);
-    assert(api.read_paths_each == NULL);
+    assert(api.nfs_from_mount == NULL && api.listdir == NULL);
+    assert(api.vlist == NULL && api.dir_cursor_free == NULL);
+    assert(api.vread_each == NULL);
     assert(api.get_object_id == NULL && api.fget_object_id == NULL && api.get_object_idv == NULL);
 
     assert(!vfsi_has_directory_cursors(&api));
-    assert(!vfsi_has_directory_cursors_with_ids(&api));
-    assert(!vfsi_has_directory_identities(&api));
     struct vfsi_dir_cursor *seeds[] = {NULL, (struct vfsi_dir_cursor *)&api};
     vfsi_free_cursors(&api, seeds, 2);
     assert(seeds[1] && !freed);
@@ -127,14 +125,14 @@ int main(void)
     fixture = OPTIONAL_PRESENT;
     assert(vfsi_dynamic_load(&api, &fixture) == 0);
     assert(api.handle == &fixture);
-    assert(api.dummy_open_mount == library_dummy_open_mount);
+    assert(api.local_open_mount == library_local_open_mount);
 
     /* Reusing a table must clear optional pointers from a previous load. */
     assert(api.preadv_ex == library_preadv_ex && api.pwritev_ex == NULL);
 
     fixture = OPTIONALS_ABSENT;
     assert(vfsi_dynamic_load(&api, &fixture) == 0);
-    assert(api.dummy_open_mount == NULL);
+    assert(api.local_open_mount == NULL);
 
     fixture = WRONG_ABI;
     assert(vfsi_dynamic_load(&api, &fixture) == EPROTO);

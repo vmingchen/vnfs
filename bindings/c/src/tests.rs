@@ -923,6 +923,8 @@ impl ListingFixture {
             _: *const c_char,
             _: *const c_char,
             _: *const vfsi_attrs,
+            _: *const vfsi_object_id,
+            _: *mut vfsi_dir_cursor,
             user: *mut c_void,
         ) -> bool {
             let indices = &mut *(user as *mut Vec<usize>);
@@ -940,11 +942,13 @@ impl ListingFixture {
         ];
         let mut indices = Vec::<usize>::new();
         let status = unsafe {
-            vfsi_listdirs(
+            vfsi_vlist(
                 self.fs,
                 pointers.as_ptr(),
+                std::ptr::null_mut(),
                 pointers.len(),
                 options,
+                0,
                 Some(cb),
                 &mut indices as *mut _ as *mut c_void,
                 results.as_mut_ptr(),
@@ -2770,7 +2774,7 @@ fn bounded_c_adapters_prune_before_io_and_preserve_error_limits() {
     unsafe {
         let mut fs = std::ptr::null_mut();
         assert_eq!(
-            vfsi_dummy_open_mount(path.as_ptr(), path.as_ptr(), &mut fs),
+            vfsi_local_open_mount(path.as_ptr(), path.as_ptr(), &mut fs),
             0
         );
         let mut context = (fs, Vec::<String>::new());
@@ -2807,7 +2811,7 @@ fn bounded_c_adapters_prune_before_io_and_preserve_error_limits() {
         let file = CString::new(root.path().join("a").as_os_str().as_bytes()).unwrap();
         let mut item = vfsi_result::panic();
         assert_eq!(
-            vfsi_read_paths_each(
+            vfsi_vread_each(
                 fs,
                 &file.as_ptr(),
                 1,
@@ -2866,7 +2870,7 @@ fn file_review_setattrv_rejects_masks_without_value_fields_before_mutating_any_f
     // No ownership change can occur even on the unfixed implementation.
     let missing = CString::new("/missing").unwrap();
     let mut fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root_path.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root_path.as_ptr(), &mut fs) }, 0);
     let allowed = VFSI_ATTR_MODE | VFSI_ATTR_SIZE | VFSI_ATTR_ATIME | VFSI_ATTR_MTIME;
     for bit in 0..u32::BITS {
         let unsupported = 1u32 << bit;
@@ -2911,7 +2915,7 @@ fn file_review_setattrv_accepts_all_value_fields_in_abi_v4() {
     std::fs::write(&file, b"original").unwrap();
     let path = CString::new("/file").unwrap();
     let mut fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root_path.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root_path.as_ptr(), &mut fs) }, 0);
     let ops = [vfsi_setattr_op {
         path: path.as_ptr(),
         mask: VFSI_ATTR_MODE | VFSI_ATTR_SIZE | VFSI_ATTR_ATIME | VFSI_ATTR_MTIME,
@@ -3059,7 +3063,7 @@ fn dummy_constructor_reports_root_setup_errors() {
     std::fs::write(&file, b"x").unwrap();
     let file = CString::new(file.as_os_str().as_bytes()).unwrap();
     let mut filesystem: *mut vfsi_fs = std::ptr::null_mut();
-    let result = unsafe { vfsi_dummy_open(file.as_ptr(), &mut filesystem) };
+    let result = unsafe { vfsi_local_open(file.as_ptr(), &mut filesystem) };
     assert!(matches!(
         result,
         value if value == libc::EEXIST || value == libc::ENOTDIR
@@ -3072,7 +3076,7 @@ fn dummy_constructor_reports_root_setup_errors() {
 fn dummy_backend_read_write_list() {
     let (_root, root) = temp_root();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root.as_ptr(), &mut fs) }, 0);
     assert!(!fs.is_null());
 
     let dir = CString::new("/d").unwrap();
@@ -3136,7 +3140,7 @@ fn dummy_backend_read_write_list() {
 fn indexed_listings_report_empty_duplicates_stop_and_reject_overflow_before_callbacks() {
     let (_root, root) = temp_root();
     let mut fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root.as_ptr(), &mut fs) }, 0);
     let dir = CString::new("/dir").unwrap();
     let empty = CString::new("/empty").unwrap();
     for path in [&dir, &empty] {
@@ -3156,6 +3160,8 @@ fn indexed_listings_report_empty_duplicates_stop_and_reject_overflow_before_call
         dir: *const c_char,
         _: *const c_char,
         _: *const vfsi_attrs,
+        _: *const vfsi_object_id,
+        _: *mut vfsi_dir_cursor,
         user: *mut c_void,
     ) -> bool {
         let seen = &mut *(user as *mut Seen);
@@ -3181,11 +3187,13 @@ fn indexed_listings_report_empty_duplicates_stop_and_reject_overflow_before_call
     let run = |options: &vfsi_listing_options,
                seen: &mut Seen,
                results: &mut [vfsi_listing_result; 3]| unsafe {
-        vfsi_listdirs(
+        vfsi_vlist(
             fs,
             dirs.as_ptr(),
+            std::ptr::null_mut(),
             3,
             options,
+            0,
             Some(cb),
             seen as *mut _ as *mut c_void,
             results.as_mut_ptr(),
@@ -3218,11 +3226,13 @@ fn indexed_listings_report_empty_duplicates_stop_and_reject_overflow_before_call
     seen.stop = false;
     assert_eq!(
         unsafe {
-            vfsi_listdirs(
+            vfsi_vlist(
                 fs,
                 bad_dirs.as_ptr(),
+                std::ptr::null_mut(),
                 2,
                 &options,
+                0,
                 Some(cb),
                 &mut seen as *mut _ as *mut c_void,
                 results.as_mut_ptr(),
@@ -3298,7 +3308,7 @@ fn recursive_listdirv_strips_backend_root_before_mount_mapping() {
 fn dummy_backend_listdirv_maps_dirs_to_entries() {
     let (_root, root) = temp_root();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root.as_ptr(), &mut fs) }, 0);
     assert!(!fs.is_null());
 
     let d1 = CString::new("/v/d1").unwrap();
@@ -3436,7 +3446,7 @@ fn listdirv_callback_can_reenter_filesystem() {
     }
     let (_root, root) = temp_root();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root.as_ptr(), &mut fs) }, 0);
     let dir = CString::new("/reentrant").unwrap();
     let path = CString::new("/reentrant/file").unwrap();
     assert_eq!(unsafe { vfsi_mkdir(fs, dir.as_ptr(), 0o755, 1) }, 0);
@@ -3489,7 +3499,7 @@ fn listdirv_callback_can_reenter_filesystem() {
 fn poisoned_backend_mutex_returns_eio() {
     let (_root, root) = temp_root();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root.as_ptr(), &mut fs) }, 0);
     let handle = unsafe { &*fs };
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = handle.fs.lock().unwrap();
@@ -3536,11 +3546,11 @@ fn scalar_open_closes_backend_handle_on_descriptor_registration_failure() {
 }
 
 #[test]
-fn dummy_open_mount_accepts_kernel_paths() {
+fn local_open_mount_accepts_kernel_paths() {
     let (_root, root) = temp_root();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
     assert_eq!(
-        unsafe { vfsi_dummy_open_mount(root.as_ptr(), root.as_ptr(), &mut fs) },
+        unsafe { vfsi_local_open_mount(root.as_ptr(), root.as_ptr(), &mut fs) },
         0
     );
     assert!(!fs.is_null());
@@ -3596,7 +3606,7 @@ fn read_paths_batches_full_file_contents() {
     let (_root, root) = temp_root();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
     assert_eq!(
-        unsafe { vfsi_dummy_open_mount(root.as_ptr(), root.as_ptr(), &mut fs) },
+        unsafe { vfsi_local_open_mount(root.as_ptr(), root.as_ptr(), &mut fs) },
         0
     );
     assert!(!fs.is_null());
@@ -3656,7 +3666,7 @@ fn read_paths_batches_full_file_contents() {
     let mut seen = Seen::default();
     assert_eq!(
         unsafe {
-            vfsi_read_paths_each(
+            vfsi_vread_each(
                 fs,
                 paths.as_ptr(),
                 paths.len(),
@@ -3686,7 +3696,7 @@ fn openv_backend_failure_marks_submitted_items_indeterminate() {
     let first = CString::new("/truncated-before-failure").unwrap();
     let second = CString::new("/missing-parent/never-created").unwrap();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root_path.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root_path.as_ptr(), &mut fs) }, 0);
 
     let mut ops = [
         vfsi_open_op {
@@ -3720,7 +3730,7 @@ fn openv_backend_failure_marks_submitted_items_indeterminate() {
 fn abi_v4_vector_io_and_bounded_streaming() {
     let (_root, root) = temp_root();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root.as_ptr(), &mut fs) }, 0);
     let mut item_results = [vfsi_result::panic(); 2];
     let mut one_result = [vfsi_result::panic(); 1];
 
@@ -4023,7 +4033,7 @@ fn close_missing_reply_keeps_known_success_and_indeterminate_category() {
 fn abi_v4_mkdir_reports_independent_successes_after_a_collision() {
     let (root_path, root) = temp_root();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root.as_ptr(), &mut fs) }, 0);
     std::fs::create_dir(root_path.path().join("existing")).unwrap();
     let names = [
         CString::new("/first").unwrap(),
@@ -4111,7 +4121,7 @@ fn setattrv_reports_later_successes_without_changing_abi_v4_layouts() {
         })
         .collect();
     let mut fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root_path.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root_path.as_ptr(), &mut fs) }, 0);
     let mut items = [vfsi_result::panic(); 3];
     let status = unsafe { vfsi_setattrv(fs, ops.as_ptr(), ops.len(), items.as_mut_ptr()) };
     unsafe { vfsi_free(fs) };
@@ -4149,7 +4159,7 @@ fn renamev_reports_nonprefix_successes_and_retains_abi_v4() {
         })
         .collect();
     let mut fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root_path.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root_path.as_ptr(), &mut fs) }, 0);
     let mut items = [vfsi_result::panic(); 3];
     let status = unsafe { vfsi_renamev(fs, ops.as_ptr(), ops.len(), items.as_mut_ptr()) };
     unsafe { vfsi_free(fs) };
@@ -4189,7 +4199,7 @@ fn copyv_reports_nonprefix_successes_without_changing_abi_v4() {
         })
         .collect();
     let mut fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root_path.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root_path.as_ptr(), &mut fs) }, 0);
     let mut items = [vfsi_result::panic(); 3];
     let status = unsafe { vfsi_copyv(fs, ops.as_ptr(), ops.len(), items.as_mut_ptr()) };
     unsafe { vfsi_free(fs) };
@@ -4211,7 +4221,7 @@ fn removev_exports_nonprefix_successes_with_abi_v4_item_results() {
     let paths = [c"/first", c"/missing", c"/last"];
     let paths: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
     let mut fs = std::ptr::null_mut();
-    assert_eq!(unsafe { vfsi_dummy_open(root_path.as_ptr(), &mut fs) }, 0);
+    assert_eq!(unsafe { vfsi_local_open(root_path.as_ptr(), &mut fs) }, 0);
     let mut items = [vfsi_result::panic(); 3];
     let status = unsafe { vfsi_removev(fs, paths.as_ptr(), paths.len(), items.as_mut_ptr()) };
     unsafe {
@@ -4353,7 +4363,7 @@ fn read_paths_checks_the_complete_batch_before_any_callback() {
         let mut calls = 0usize;
         // SAFETY: the fixture, path array and counter remain live throughout the call.
         let result = unsafe {
-            vfsi_read_paths_each(
+            vfsi_vread_each(
                 fs,
                 paths.as_ptr(),
                 paths.len(),
@@ -4725,7 +4735,7 @@ fn copy_unit_projection_preserves_errno_and_certainty_after_progress() {
 }
 
 #[test]
-fn read_paths_each_keeps_indices_after_missing_and_large_inputs() {
+fn vread_each_keeps_indices_after_missing_and_large_inputs() {
     unsafe extern "C" fn receive(i: usize, bytes: *const u8, len: usize, state: *mut c_void) {
         // SAFETY: state is the live vector below, bytes are borrowed for this call.
         unsafe {
@@ -4746,10 +4756,10 @@ fn read_paths_each_keeps_indices_after_missing_and_large_inputs() {
     // SAFETY: names and output slots remain live until all callbacks return.
     unsafe {
         assert_eq!(
-            vfsi_dummy_open_mount(root.as_ptr(), root.as_ptr(), &mut fs),
+            vfsi_local_open_mount(root.as_ptr(), root.as_ptr(), &mut fs),
             0
         );
-        let status = vfsi_read_paths_each(
+        let status = vfsi_vread_each(
             fs,
             paths.as_ptr(),
             paths.len(),
@@ -4762,7 +4772,7 @@ fn read_paths_each_keeps_indices_after_missing_and_large_inputs() {
         assert_eq!(results[1].err_no, libc::ENOENT as u32);
         assert_eq!(results[2].err_no, libc::EFBIG as u32);
         let mut limited = [vfsi_result::panic()];
-        let batch = vfsi_read_paths_each(
+        let batch = vfsi_vread_each(
             fs,
             paths.as_ptr(),
             1,

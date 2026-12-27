@@ -740,7 +740,7 @@ pub unsafe extern "C" fn vfsi_read_streamv(
 /// Follow the module pointer contract. Provide count input paths and disjoint
 /// writable item results. For count zero, paths, results and callback may be null.
 #[no_mangle]
-pub unsafe extern "C" fn vfsi_read_paths_each(
+pub unsafe extern "C" fn vfsi_vread_each(
     fs: *mut vfsi_fs,
     paths: *const *const c_char,
     count: usize,
@@ -812,7 +812,7 @@ pub unsafe extern "C" fn vfsi_read_paths_each(
                 Ok(())
             })
             .collect();
-        unit_results("read_paths_each", results, Ok(statuses), |_| {});
+        unit_results("vread_each", results, Ok(statuses), |_| {});
         vfsi_result::success(count)
     })
 }

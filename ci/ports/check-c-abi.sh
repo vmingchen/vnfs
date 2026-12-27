@@ -15,8 +15,10 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(handle && vfsi_dynamic_load(&api, handle) == 0);
-    assert(api.read_paths_each && vfsi_has_directory_cursors(&api));
-    assert(vfsi_has_directory_cursors_with_ids(&api));
+    assert(api.vread_each && vfsi_has_directory_cursors(&api));
+    assert(!dlsym(handle, "vfsi_listdirs") && !dlsym(handle, "vfsi_listdirs_with_ids"));
+    assert(!dlsym(handle, "vfsi_listdirs_from_cursors") &&
+           !dlsym(handle, "vfsi_listdirs_from_cursors_with_ids"));
     assert(!dlsym(handle, "vfsi_read_paths") && !dlsym(handle, "vfsi_read_paths_with_limit"));
     assert(!dlsym(handle, "vfsi_nfs_open_mount"));
     return dlclose(handle);

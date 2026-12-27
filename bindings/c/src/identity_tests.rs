@@ -11,7 +11,7 @@ fn local(root: &Path, mount: &str) -> *mut vfsi_fs {
     let mount = CString::new(mount).unwrap();
     let mut fs = std::ptr::null_mut();
     assert_eq!(
-        unsafe { vfsi_dummy_open_mount(root.as_ptr(), mount.as_ptr(), &mut fs) },
+        unsafe { vfsi_local_open_mount(root.as_ptr(), mount.as_ptr(), &mut fs) },
         0
     );
     fs
@@ -673,6 +673,7 @@ fn identity_listings_share_aliases_and_validate_cohort_before_delivery() {
         name: *const c_char,
         attrs: *const vfsi_attrs,
         id: *const vfsi_object_id,
+        _: *mut vfsi_dir_cursor,
         data: *mut c_void,
     ) -> bool {
         let seen = &mut *(data as *mut Vec<(usize, String, vfsi_attrs, vfsi_object_id)>);
@@ -700,11 +701,13 @@ fn identity_listings_share_aliases_and_validate_cohort_before_delivery() {
     let mut rows = Vec::<(usize, String, vfsi_attrs, vfsi_object_id)>::new();
     let data = &mut rows as *mut _ as *mut c_void;
     let run = |options: &vfsi_listing_options, results: &mut [vfsi_listing_result; 2]| unsafe {
-        vfsi_listdirs_with_ids(
+        vfsi_vlist(
             fs,
             dirs.as_ptr(),
+            std::ptr::null_mut(),
             2,
             options,
+            VFSI_LIST_IDENTITIES,
             Some(collect),
             data,
             results.as_mut_ptr(),
@@ -739,6 +742,7 @@ fn identity_listings_never_query_attrs_and_missing_identity_fails_before_deliver
         _: *const c_char,
         _: *const vfsi_attrs,
         id: *const vfsi_object_id,
+        _: *mut vfsi_dir_cursor,
         data: *mut c_void,
     ) -> bool {
         *(data as *mut usize) += 1;
@@ -757,11 +761,13 @@ fn identity_listings_never_query_attrs_and_missing_identity_fails_before_deliver
         let mut result = vfsi_listing_result::default();
         let mut delivered = 0usize;
         let status = unsafe {
-            vfsi_listdirs_with_ids(
+            vfsi_vlist(
                 fs,
                 dirs.as_ptr(),
+                std::ptr::null_mut(),
                 1,
                 &options,
+                VFSI_LIST_IDENTITIES,
                 Some(collect),
                 &mut delivered as *mut _ as *mut c_void,
                 &mut result,
@@ -843,6 +849,7 @@ fn live_inline_listing_identity_matches_queries_on_both_nfs_versions() {
         _: *const c_char,
         attrs: *const vfsi_attrs,
         id: *const vfsi_object_id,
+        _: *mut vfsi_dir_cursor,
         data: *mut c_void,
     ) -> bool {
         let rows = &mut *(data as *mut Vec<(vfsi_attrs, vfsi_object_id)>);
@@ -874,11 +881,13 @@ fn live_inline_listing_identity_matches_queries_on_both_nfs_versions() {
         let mut result = vfsi_listing_result::default();
         assert_eq!(
             unsafe {
-                vfsi_listdirs_with_ids(
+                vfsi_vlist(
                     fs,
                     &croot.as_ptr(),
+                    std::ptr::null_mut(),
                     1,
                     &options,
+                    VFSI_LIST_IDENTITIES,
                     Some(collect),
                     &mut rows as *mut _ as *mut c_void,
                     &mut result,
@@ -929,12 +938,13 @@ fn cursor_identity_uses_inline_attrs_without_getattr_and_rejects_missing_ids() {
             attributes: VFSI_ATTR_MODE | VFSI_ATTR_FILEID,
         };
         let status = unsafe {
-            vfsi_listdirs_from_cursors_with_ids(
+            vfsi_vlist(
                 fs,
                 dirs.as_ptr(),
                 cursors.as_mut_ptr(),
                 1,
                 &options,
+                VFSI_LIST_CHILDREN | VFSI_LIST_IDENTITIES,
                 Some(collect),
                 &mut ids as *mut _ as *mut c_void,
                 results.as_mut_ptr(),

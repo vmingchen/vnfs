@@ -12,7 +12,7 @@ with:
 cargo build -p vfsi-c
 ```
 
-Use `vfsi_read_paths_each` to read independently under shared and per-file limits.
+Use `vfsi_vread_each` to read independently under shared and per-file limits.
 The callback receives the original index and borrowed bytes for each success.
 Check the batch status first, then each input status. A missing path leaves
 successful siblings available, including repeated paths.
@@ -88,7 +88,7 @@ and require `VFSI_ABI_VERSION` before resolving or invoking the rest of the
 API. Attribute structures also carry their size and ABI version.
 
 ABI v4 requires matching headers and library. Rebuild consumers after upgrading.
-Use `vfsi_read_paths_each` for bounded whole-file reads and
+Use `vfsi_vread_each` for bounded whole-file reads and
 `vfsi_nfs_open_mount_export` for explicit mount mappings. The dynamic loader
 leaves unavailable operations null. Check the functions needed for the chosen
 operation before opening files or publishing callbacks.
@@ -271,20 +271,12 @@ values with kernel device IDs.
 
 ## Retained directory cohorts
 
-The optional `vfsi_listdirs_from_cursors` and `vfsi_dir_cursor_free` symbols let
-applications carry native child-directory cursors across their own filtered
-frontiers.
-Each cohort is bounded and fully validated before callbacks. Cursor inputs are
-consumed after preflight, and each delivered child is owned by the callback:
-retain admitted children for descent and free excluded children. See the header
-for cancellation, lifetime, and quota rules.
-
-Applications that also need scoped identities can resolve the optional
-`vfsi_listdirs_from_cursors_with_ids` symbol with `vfsi_dir_cursor_free`.
-It returns attributes, identity, and retained children from the same READDIR
-observation. Copy each borrowed identity before returning; child ownership and
-quotas match the cursor-only API. Ordinary cursor listings allocate no identity
-storage. If the symbol pair is absent, retain the application's existing
+Use `vfsi_vlist` for a bounded shallow scan. Pass null cursors and zero flags
+for ordinary paths. Supply a cursor array and `VFSI_LIST_CHILDREN` to retain
+selected subdirectories for later descent. Free unused children with
+`vfsi_dir_cursor_free`. Add `VFSI_LIST_IDENTITIES` when rows need borrowed
+identities from the same listing. Both flags are independent. A listing error
+before delivery lets applications use their existing
 path-based or POSIX fallback.
 
 ## Independent I/O outcomes (optional symbols)
