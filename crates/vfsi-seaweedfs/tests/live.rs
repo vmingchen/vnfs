@@ -671,7 +671,11 @@ fn patch_keeps_unmodified_chunks_and_sparse_holes() -> Result {
     let far = 128_u64 << 20;
     fs.vwrite_ops([WriteOp::at(&opened[0], far, b"tail")], Default::default())?;
     assert_eq!(metrics.volume_gets(), 0);
-    assert_eq!(admin.attrs(&path)?.len(), Some(far + 4));
+    let size = admin.attrs(&path)?.len();
+    assert_eq!(size, Some(far + 4));
+    let listed = admin.list(&root)?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].attrs().len(), size);
     let mut reads = fs.vread_ops([ReadOp::range(&opened[0], far - 2, 10)], Default::default())?;
     assert_eq!(reads.pop().unwrap().into_data().unwrap(), b"\0\0tail");
     fs.vclose(opened)?;

@@ -270,18 +270,30 @@ impl<T> ReadGroup<T> {
 
     /// Keep only complete speculative responses and respect the aggregate cap.
     pub fn retain(&mut self, id: usize, offset: u64, len: usize, data: T, budget: usize) {
-        if len == 0 || len > budget || self.pending.contains_key(&id) {
+        if len == 0
+            || len > budget
+            || offset.checked_add(len as u64).is_none()
+            || self.pending.contains_key(&id)
+        {
+            return;
+        }
+        // Reserve the net increase before eviction. A failed speculative
+        // fill must not discard siblings when another open holds the pool.
+        let mut recycled = 0;
+        for key in &self.order {
+            if self.bytes - recycled <= budget - len {
+                break;
+            }
+            recycled += self.pending[key].1;
+        }
+        if len > recycled && !self.pool.claim(len - recycled) {
             return;
         }
         while self.bytes > budget - len {
             let oldest = self.order.pop_front().expect("accounted sibling");
-            let removed = self.pending.remove(&oldest).expect("pending sibling").1;
-            self.pool.release(removed as u64);
-            self.bytes -= removed;
+            self.bytes -= self.pending.remove(&oldest).expect("pending sibling").1;
         }
-        if !self.pool.claim(len) {
-            return;
-        }
+        self.pool.release(recycled.saturating_sub(len) as u64);
         self.pool.0.prefetched.fetch_add(len as u64, Relaxed);
         self.bytes += len;
         self.order.push_back(id);
@@ -403,6 +415,38 @@ mod tests {
         drop(w);
         assert_eq!(pool.stats().retained_bytes, 0);
     }
+    #[test]
+    fn uncacheable_speculation_preserves_pending_siblings() {
+        let pool = MemoryPool::new(8);
+        let mut window = ReadWindow::new(&pool);
+        window.fill(0, 4, ());
+        let mut group = ReadGroup::new(&pool);
+        group.retain(1, 0, 1, (), 4);
+        group.retain(2, 0, 3, (), 4);
+        // Replacing the oldest sibling would free only one byte.
+        group.retain(3, 0, 2, (), 5);
+        assert_eq!(pool.stats().pressure, 1);
+        assert_eq!(group.bytes(), 4);
+        drop(window);
+        group.retain(3, 0, 2, (), 5);
+        assert_eq!(pool.stats().retained_bytes, 5);
+        assert!(group.take(1, 0..1).is_none());
+        group.retain(4, 0, 1, (), 2);
+        assert_eq!(pool.stats().retained_bytes, 1);
+        assert_eq!(group.take(4, 0..1), Some((0, ())));
+        assert_eq!(pool.stats().retained_bytes, 0);
+    }
+
+    #[test]
+    fn uncacheable_overflowing_speculation_is_discarded() {
+        let pool = MemoryPool::new(8);
+        let mut group = ReadGroup::new(&pool);
+        group.retain(1, u64::MAX - 1, 2, (), 8);
+        assert_eq!(group.bytes(), 0);
+        group.retain(1, u64::MAX - 1, 1, (), 8);
+        assert_eq!(group.take(1, u64::MAX - 1..u64::MAX), Some((0, ())));
+    }
+
     #[test]
     fn siblings_obey_count_cursor_and_byte_limits() {
         let pool = MemoryPool::new(1024);

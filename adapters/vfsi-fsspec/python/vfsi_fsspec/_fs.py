@@ -1002,15 +1002,11 @@ def _bounded_readlines(stream, hint, fs, path):
 
 def _binary_lines(data):
     """Split a binary read at LF, retaining each line's terminator."""
-    lines = []
-    start = 0
-    while (end := data.find(b"\n", start)) >= 0:
-        end += 1
-        lines.append(data[start:end])
-        start = end
-    if start < len(data):
-        lines.append(data[start:])
-    return lines
+    # Reuse a single line even when it ends with LF. BytesIO handles
+    # multiple lines in C and, unlike splitlines(), preserves bare CR.
+    if data.find(b"\n", 0, -1) < 0:
+        return [data] if data else []
+    return io.BytesIO(data).readlines()
 
 
 def _require_empty_read(remote, path, limit, allocation_base=0):

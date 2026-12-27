@@ -25,9 +25,12 @@ pub(super) use watch::Watch;
 // Don't pin inline content, extended attributes or remote storage descriptors
 // for the lifetime of a paging cursor or a recursive listing.
 fn listing_entry(e: Entry) -> Entry {
+    // Filers may still return chunks despite the listing projection.
+    // Preserve their logical end before dropping them, just as in a lookup.
+    let file_size = size(&e);
     let mut attrs = e.attributes;
     if let Some(a) = &mut attrs {
-        a.file_size = a.file_size.max(e.content.len() as u64);
+        a.file_size = file_size;
     }
     Entry {
         name: e.name,
@@ -2022,8 +2025,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(size(&e), 4099);
+        let listed = listing_entry(e.clone());
+        assert!(listed.chunks.is_empty());
+        assert_eq!(size(&listed), 4099);
         e.attributes.as_mut().unwrap().file_size = 8192;
         assert_eq!(size(&e), 8192);
+        assert_eq!(size(&listing_entry(e)), 8192);
     }
     #[test]
     fn parallel_chunks_must_be_in_order_and_disjoint() {

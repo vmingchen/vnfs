@@ -72,7 +72,7 @@ impl<K: Clone + Hash + Ord, T> Lru<K, T> {
         self.insert_at(key, value, bytes, Instant::now());
     }
     fn insert_at(&mut self, key: K, value: T, bytes: usize, now: Instant) {
-        if self.capacity == 0 {
+        if self.capacity == 0 || self.ttl == Some(Duration::ZERO) {
             return;
         }
         self.remove(&key);
@@ -180,6 +180,15 @@ impl<K: Clone + Hash + Ord, T> Drop for Lru<K, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uncacheable_zero_ttl_blocks_do_not_charge_the_shared_pool() {
+        let pool = MemoryPool::new(8);
+        let mut cache = Lru::expiring_blocks(&pool, None, Duration::ZERO);
+        cache.insert(1, (), 8);
+        assert_eq!(pool.stats().retained_bytes, 0);
+        assert!(!cache.contains(&1));
+    }
+
     #[test]
     fn expired_blocks_release_shared_memory() {
         let pool = MemoryPool::new(8);
