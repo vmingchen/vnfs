@@ -296,6 +296,45 @@ pub(super) fn copy_batch(
             .collect::<Vec<_>>();
         &staging
     };
+    let publish = copy_admitted(fs, batch, temps, direct, (ready, candidates), results);
+    if direct {
+        return;
+    }
+    let mut cleanup = Vec::new();
+    if !publish.is_empty() {
+        let pairs = publish
+            .iter()
+            .map(|&j| (&temps[j], &targets[j]))
+            .collect::<Vec<_>>();
+        let outcomes = publication::publish_files(fs, &pairs, mode.file_rename());
+        for (j, r) in publish.into_iter().zip(outcomes) {
+            if r.as_ref()
+                .is_err_and(|e| e.state() != FailureState::Unknown)
+            {
+                cleanup.push(&temps[j]);
+            }
+            results[batch[j].i] = if mode == TreeBuildMode::MergeSkip {
+                publication::skip_collision(fs, &targets[j], r)
+            } else {
+                r
+            };
+        }
+    }
+    if !cleanup.is_empty() {
+        let _ = fs.vremove_each(&cleanup, crate::api::RemoveMode::File);
+    }
+}
+
+// Both tree plans and deferred publication reserve siblings exclusively.
+// Keep ownership and unknown-effect handling in one place.
+fn copy_admitted(
+    fs: &(impl Vfsi + ?Sized),
+    batch: &[CopyEntry],
+    temps: &[PathBuf],
+    direct: bool,
+    (mut ready, mut candidates): (Vec<usize>, Vec<usize>),
+    results: &mut [OpResult<()>],
+) -> Vec<usize> {
     // A backend that opens new files as part of COPY can keep those
     // handles through data transfer. Staged publications retain explicit
     // reservations so cleanup only unlinks names we know we own.
@@ -379,7 +418,7 @@ pub(super) fn copy_batch(
         results,
     );
     if direct {
-        return;
+        return publish;
     }
     publish.retain(|&j| {
         if let Err(error) = &results[batch[j].i] {
@@ -390,26 +429,141 @@ pub(super) fn copy_batch(
         }
         true
     });
-    if !publish.is_empty() {
-        let pairs = publish
-            .iter()
-            .map(|&j| (&temps[j], &targets[j]))
-            .collect::<Vec<_>>();
-        let outcomes = publication::publish_files(fs, &pairs, mode.file_rename());
-        for (j, r) in publish.into_iter().zip(outcomes) {
-            if r.as_ref()
-                .is_err_and(|e| e.state() != FailureState::Unknown)
-            {
-                cleanup.push(&temps[j]);
-            }
-            results[batch[j].i] = if mode == TreeBuildMode::MergeSkip {
-                publication::skip_collision(fs, &targets[j], r)
-            } else {
-                r
-            };
-        }
-    }
     if !cleanup.is_empty() {
         let _ = fs.vremove_each(&cleanup, crate::api::RemoveMode::File);
     }
+    publish
+}
+
+/// A complete regular file staged under an exclusively acquired sibling name.
+///
+/// Use [Self::publish] to install it once. Dropping an unpublished copy tries
+/// to remove the temporary file. Use [Self::discard] to observe cleanup errors.
+#[must_use = "publish this copy or discard it"]
+pub struct StagedCopy<F: Vfsi> {
+    fs: std::sync::Arc<F>,
+    destination: PathBuf,
+    temp: Option<PathBuf>,
+}
+
+impl<F: Vfsi> StagedCopy<F> {
+    /// Final name in this client's namespace.
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    /// Install the file without replacing an existing name. If the backend
+    /// lacks no-replace rename, use exclusive hard-link publication when
+    /// supported. A failed cleanup after successful linking leaves both names.
+    pub fn publish(self) -> OpResult<()> {
+        self.install(|fs, temp, dest| {
+            publication::publish_files(fs, &[(temp, dest)], crate::api::RenameMode::NoReplace)
+                .pop()
+                .unwrap()
+        })
+    }
+
+    /// Publish using a custom operation, for example through a kernel mount
+    /// to keep its metadata cache coherent. The operation receives the
+    /// temporary and final paths in the client's namespace. On success it
+    /// must consume the temporary name. Return an unknown failure if that
+    /// name may have been removed. A definite failure permits cleanup.
+    pub fn publish_with(self, install: impl FnOnce(&Path, &Path) -> OpResult<()>) -> OpResult<()> {
+        self.install(|_, temp, dest| install(temp, dest))
+    }
+
+    fn install(
+        mut self,
+        install: impl FnOnce(&F, &PathBuf, &PathBuf) -> OpResult<()>,
+    ) -> OpResult<()> {
+        // Disarm before invoking the installer. On an ambiguous result or panic
+        // another file might already occupy the old staging name.
+        let temp = self.temp.take().unwrap();
+        let result = install(&self.fs, &temp, &self.destination);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.state() != FailureState::Unknown && e.progress().is_none())
+        {
+            self.temp = Some(temp);
+        }
+        result
+    }
+
+    /// Remove this copy without publishing. Cleanup is attempted only once.
+    pub fn discard(mut self) -> IoResult<()> {
+        self.fs.remove_file(self.temp.take().unwrap())
+    }
+}
+
+impl<F: Vfsi> Drop for StagedCopy<F> {
+    fn drop(&mut self) {
+        if let Some(temp) = self.temp.take() {
+            let _ = self.fs.remove_file(temp);
+        }
+    }
+}
+
+pub(in crate::api::extensions) fn stage_copies<F: Vfsi + Clone>(
+    fs: &F,
+    pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
+) -> EachResult<StagedCopy<F>> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut targets = HashSet::new();
+    for (source, target) in pairs {
+        validate_source(source.as_ref())?;
+        validate_source(target.as_ref())?;
+        if !targets.insert(key(target.as_ref())) {
+            return Err(invalid());
+        }
+    }
+    if pairs
+        .iter()
+        .any(|(src, _)| targets.contains(&key(src.as_ref())))
+    {
+        return Err(invalid());
+    }
+    let prefix = crate::api::replace::temp_prefix();
+    let temps = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, (_, target))| target.as_ref().with_file_name(format!("{prefix}-{i:x}")))
+        .collect::<Vec<_>>();
+    if temps.iter().any(|temp| targets.contains(&key(temp))) {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    let fs = std::sync::Arc::new(fs.clone());
+    let mut output = Vec::with_capacity(pairs.len());
+    for (batch, temps) in pairs.chunks(BATCH_SIZE).zip(temps.chunks(BATCH_SIZE)) {
+        let entries = batch
+            .iter()
+            .enumerate()
+            .map(|(i, (source, target))| CopyEntry {
+                i,
+                source: source.as_ref().to_owned(),
+                path: target.as_ref().to_owned(),
+                attrs: None,
+            })
+            .collect::<Vec<_>>();
+        let mut results = (0..batch.len()).map(|_| Ok(())).collect::<Vec<_>>();
+        copy_admitted(
+            fs.as_ref(),
+            &entries,
+            temps,
+            false,
+            (Vec::new(), (0..entries.len()).collect()),
+            &mut results,
+        );
+        output.extend(entries.into_iter().zip(temps).zip(results).map(
+            |((entry, temp), result)| {
+                result.map(|()| StagedCopy {
+                    fs: fs.clone(),
+                    destination: entry.path,
+                    temp: Some(temp.clone()),
+                })
+            },
+        ));
+    }
+    Ok(output)
 }

@@ -1688,6 +1688,25 @@ pub trait VfsiExt: Vfsi {
         crate::internal::collect_unit(self.vcopy_each(pairs, options), pairs.len())
     }
 
+    /// Copy regular files to exclusive temporary siblings for later publication.
+    ///
+    /// Each success owns one [StagedCopy](crate::api::StagedCopy). Publish
+    /// individually in application order or discard unwanted results. The
+    /// destination is never replaced. Only an outer rejection or an individual
+    /// `NotAttempted` result guarantees no input effects for the respective work.
+    /// Cloning the client must share a namespace. Keep source files, destination
+    /// parents and staging names stable and trusted until publication or discard.
+    /// A crash or ambiguous outcome can leave temporary files.
+    fn vstage_copy(
+        &self,
+        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
+    ) -> crate::EachResult<crate::api::StagedCopy<Self>>
+    where
+        Self: Clone,
+    {
+        tree::stage_copies(self, pairs)
+    }
+
     /// Move multiple entries using the default replacement rules.
     ///
     /// Each `(source, destination)` pair follows the rules of [`ScalarExt::rename`].

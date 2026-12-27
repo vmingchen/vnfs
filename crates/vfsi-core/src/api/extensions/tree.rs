@@ -16,6 +16,8 @@ pub use builder::TreeBuilder;
 mod publication;
 use publication::Stage;
 mod sources;
+pub use sources::StagedCopy;
+pub(super) use sources::stage_copies;
 use sources::{CopyEntry, copy_batch, stream};
 
 /// A relative destination and its single-use content source.

@@ -85,7 +85,7 @@ pub use handles::{OpenedDir, OpenedFile};
 mod vfsi;
 pub use vfsi::Vfsi;
 mod extensions;
-pub use extensions::tree::{TreeBuildMode, TreeBuilder, TreeEntry, TreeOptions};
+pub use extensions::tree::{StagedCopy, TreeBuildMode, TreeBuilder, TreeEntry, TreeOptions};
 pub use extensions::{ScalarExt, VfsiExt};
 mod metadata;
 pub use metadata::{AttrsOptions, SetAttrs, SetAttrsOp};

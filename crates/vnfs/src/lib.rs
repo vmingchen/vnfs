@@ -107,8 +107,8 @@ pub mod posix {
 pub mod files {
     pub use vfsi_core::api::{
         OpenOptions, PrefetchOptions, PrefetchedFile, ReadOp, ReadOptions, ReadOutput,
-        ReplaceOptions, ResourceLimits, StreamChunk, StreamCompletion, StreamOptions, SyncMode,
-        WriteOp, WriteOptions, WriteOutput,
+        ReplaceOptions, ResourceLimits, StagedCopy, StreamChunk, StreamCompletion, StreamOptions,
+        SyncMode, WriteOp, WriteOptions, WriteOutput,
     };
     pub use vfsi_core::{
         AsTarget, Capabilities, CopyOptions, FilesystemStats, FsObjHandle, OpenFlags, OpenOp,

@@ -1048,3 +1048,72 @@ fn tree_copy_rejects_unbudgeted_virtual_contents() {
     fs.copy(source, &dest).unwrap();
     assert_eq!(std::fs::read(dest).unwrap(), std::fs::read(source).unwrap());
 }
+
+#[test]
+fn staged_copy_publishes_in_application_order_and_never_clobbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("src"), b"source").unwrap();
+    let fs = Posix::new(root).unwrap();
+    let mut stages = fs
+        .vstage_copy(&[("src", "a"), ("src", "b"), ("src", "c"), ("src", "d")])
+        .unwrap();
+    assert!(!root.join("b").exists());
+    stages.pop().unwrap().unwrap().discard().unwrap();
+    drop(stages.pop());
+    let b = stages.pop().unwrap().unwrap();
+    assert_eq!(b.destination(), std::path::Path::new("b"));
+    b.publish().unwrap();
+    assert_eq!(std::fs::read(root.join("b")).unwrap(), b"source");
+    std::fs::write(root.join("a"), b"concurrent").unwrap();
+    let error = stages.pop().unwrap().unwrap().publish().unwrap_err();
+    assert_eq!(error.cause().kind(), ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(root.join("a")).unwrap(), b"concurrent");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 3);
+}
+
+#[test]
+fn staged_copy_rejects_aliases_and_retains_siblings_after_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("src"), b"source").unwrap();
+    let fs = Posix::new(root).unwrap();
+    assert!(fs.vstage_copy(&[("src", "a"), ("src", "/a")]).is_err());
+    assert!(fs.vstage_copy(&[("src", "a"), ("a", "b")]).is_err());
+    assert!(fs.vstage_copy(&[("src", "a/")]).is_err());
+    let mut stages = fs.vstage_copy(&[("missing", "a"), ("src", "b")]).unwrap();
+    stages.pop().unwrap().unwrap().publish().unwrap();
+    assert!(stages.pop().unwrap().is_err());
+    assert_eq!(std::fs::read(root.join("b")).unwrap(), b"source");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[test]
+fn ambiguous_stage_publication_does_not_unlink_a_new_occupant() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("src"), b"source").unwrap();
+    let fs = Posix::new(root).unwrap();
+    let stage = fs
+        .vstage_copy(&[("src", "dst")])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let mut reused = None;
+    let err = stage
+        .publish_with(|temp, dest| {
+            let temp = root.join(temp);
+            std::fs::rename(&temp, root.join(dest)).unwrap();
+            std::fs::write(&temp, b"other writer").unwrap();
+            reused = Some(temp);
+            Err(vnfs::error::OpError::unknown(
+                ErrorKind::TimedOut.into(),
+                None,
+            ))
+        })
+        .unwrap_err();
+    assert_eq!(err.state(), vnfs::error::FailureState::Unknown);
+    assert_eq!(std::fs::read(reused.unwrap()).unwrap(), b"other writer");
+    assert_eq!(std::fs::read(root.join("dst")).unwrap(), b"source");
+}
