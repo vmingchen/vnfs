@@ -1729,7 +1729,9 @@ pub trait VfsiExt: Vfsi {
     /// Copy regular files to exclusive temporary siblings for later publication.
     ///
     /// Each success owns one [StagedCopy](crate::api::StagedCopy). Publish
-    /// individually in application order or discard unwanted results. The
+    /// individually in application order, use
+    /// [StagedCopy::publish_all](crate::api::StagedCopy::publish_all) to batch
+    /// independent names, or discard unwanted results. The
     /// destination is never replaced. Only an outer rejection or an individual
     /// `NotAttempted` result guarantees no input effects for the respective work.
     /// Cloning the client must share a namespace. Keep source files, destination

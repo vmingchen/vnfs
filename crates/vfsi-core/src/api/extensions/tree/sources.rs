@@ -456,11 +456,38 @@ impl<F: Vfsi> StagedCopy<F> {
     /// lacks no-replace rename, use exclusive hard-link publication when
     /// supported. A failed cleanup after successful linking leaves both names.
     pub fn publish(self) -> OpResult<()> {
-        self.install(|fs, temp, dest| {
-            publication::publish_files(fs, &[(temp, dest)], crate::api::RenameMode::NoReplace)
-                .pop()
-                .unwrap()
-        })
+        Self::publish_all(vec![self]).pop().unwrap()
+    }
+
+    /// Publish completed copies in bounded groups, preserving outcome order.
+    ///
+    /// Copies from the same staging call can share a vector rename or
+    /// link/remove. Separate staging calls are never combined, even when
+    /// interleaved. A collision leaves the winning name intact. This operation
+    /// is not atomic across destinations. Inspect every outcome before retrying.
+    pub fn publish_all(mut copies: Vec<Self>) -> Vec<OpResult<()>> {
+        let mut results = Vec::with_capacity(copies.len());
+        for group in copies.chunk_by_mut(|a, b| std::sync::Arc::ptr_eq(&a.fs, &b.fs)) {
+            for batch in group.chunks_mut(BATCH_SIZE) {
+                // Disarm before submission. Ambiguous publication or a backend
+                // panic can leave the name available for another creator.
+                let temps: Vec<_> = batch.iter_mut().map(|c| c.temp.take().unwrap()).collect();
+                let pairs = temps
+                    .iter()
+                    .zip(batch.iter().map(|c| &c.destination))
+                    .collect::<Vec<_>>();
+                let outcomes = publication::publish_files(
+                    batch[0].fs.as_ref(),
+                    &pairs,
+                    crate::api::RenameMode::NoReplace,
+                );
+                for ((copy, temp), result) in batch.iter_mut().zip(temps).zip(outcomes) {
+                    copy.retain_for_cleanup(temp, &result);
+                    results.push(result);
+                }
+            }
+        }
+        results
     }
 
     /// Publish using a custom operation, for example through a kernel mount
@@ -468,25 +495,25 @@ impl<F: Vfsi> StagedCopy<F> {
     /// temporary and final paths in the client's namespace. On success it
     /// must consume the temporary name. Return an unknown failure if that
     /// name may have been removed. A definite failure permits cleanup.
-    pub fn publish_with(self, install: impl FnOnce(&Path, &Path) -> OpResult<()>) -> OpResult<()> {
-        self.install(|_, temp, dest| install(temp, dest))
-    }
-
-    fn install(
+    pub fn publish_with(
         mut self,
-        install: impl FnOnce(&F, &PathBuf, &PathBuf) -> OpResult<()>,
+        install: impl FnOnce(&Path, &Path) -> OpResult<()>,
     ) -> OpResult<()> {
         // Disarm before invoking the installer. On an ambiguous result or panic
         // another file might already occupy the old staging name.
         let temp = self.temp.take().unwrap();
-        let result = install(&self.fs, &temp, &self.destination);
+        let result = install(&temp, &self.destination);
+        self.retain_for_cleanup(temp, &result);
+        result
+    }
+
+    fn retain_for_cleanup(&mut self, temp: PathBuf, result: &OpResult<()>) {
         if result
             .as_ref()
             .is_err_and(|e| e.state() != FailureState::Unknown && e.progress().is_none())
         {
             self.temp = Some(temp);
         }
-        result
     }
 
     /// Remove this copy without publishing. Cleanup is attempted only once.

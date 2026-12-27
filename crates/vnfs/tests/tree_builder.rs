@@ -1231,3 +1231,29 @@ fn empty_import_locks_build_mode_and_options_before_destructive_changes() {
     assert!(empty.with_options(TreeOptions::new()).build().is_err());
     assert!(!root.join("other").exists());
 }
+
+#[test]
+fn batch_publication_is_exclusive_and_respects_staging_namespaces() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let mut copies = Vec::new();
+    for (root, data) in [(left.path(), "left"), (right.path(), "right")] {
+        std::fs::write(root.join("source"), data).unwrap();
+        let fs = Posix::new(root).unwrap();
+        copies.extend(
+            fs.vstage_copy(&[("source", "a"), ("source", "b")])
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap),
+        );
+    }
+    std::fs::write(left.path().join("b"), "winner").unwrap();
+    let results = vnfs::files::StagedCopy::publish_all(copies);
+    assert!(
+        matches!(&results[..],[Ok(()),Err(e),Ok(()),Ok(())] if e.cause().kind()==ErrorKind::AlreadyExists)
+    );
+    assert_eq!(std::fs::read(left.path().join("a")).unwrap(), b"left");
+    assert_eq!(std::fs::read(left.path().join("b")).unwrap(), b"winner");
+    assert_eq!(std::fs::read(right.path().join("b")).unwrap(), b"right");
+    assert_eq!(std::fs::read_dir(left.path()).unwrap().count(), 3);
+}
