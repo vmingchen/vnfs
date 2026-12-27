@@ -176,6 +176,21 @@ impl ListDirOptions {
         self.fields = Some(value);
         self
     }
+    /// Add mandatory fields. The first explicit selection replaces the default
+    /// stat projection. Required fields take precedence over optional fields.
+    /// Raw Vfsi calls request the union and leave validation to the caller.
+    pub fn require(mut self, fields: Attributes) -> Self {
+        self.fields.get_or_insert(Attributes::empty());
+        self.required |= fields;
+        self
+    }
+    /// Add best-effort fields without requiring backend support. The first
+    /// explicit selection replaces the default stat projection. MODE is always
+    /// requested. Check `entry.attrs().contains(fields)` before use.
+    pub fn optional(mut self, fields: Attributes) -> Self {
+        self.fields = Some(self.fields.unwrap_or_default() | fields);
+        self
+    }
     /// Require these fields on every entry returned by VfsiExt, before
     /// delivering the page. Raw Vfsi calls only request the combined mask.
     pub const fn with_required_fields(mut self, fields: Attributes) -> Self {
@@ -568,6 +583,24 @@ mod option_layout_tests {
         truncate: bool,
         fields: Option<Attributes>,
     }
+    #[test]
+    fn explicit_field_profiles_are_additive_and_order_independent() {
+        let must = Attributes::file_type() | Attributes::SIZE;
+        let extra = Attributes::MTIME | Attributes::SIZE;
+        let a = ListDirOptions::new().require(must).optional(extra);
+        let b = ListDirOptions::new()
+            .optional(extra)
+            .require(Attributes::SIZE)
+            .require(Attributes::MODE);
+        for selection in [a, b] {
+            assert_eq!(selection.fields(), must | extra);
+            assert_eq!(selection.required_fields(), must);
+        }
+        assert!(
+            Attributes::unix_stat().contains(Attributes::timestamps() | Attributes::disk_usage())
+        );
+    }
+
     #[test]
     fn page_size_can_return_to_default_without_changing_the_budget() {
         let defaults = ListDirOptions::new().with_max_entries(7);

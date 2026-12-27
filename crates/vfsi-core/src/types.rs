@@ -607,6 +607,27 @@ impl AttrMask {
         AttrMask::MODE | AttrMask::SIZE | AttrMask::NLINK | AttrMask::FILEID | AttrMask::FS_ID
     }
 
+    /// File type and permissions travel together in this API.
+    pub const fn file_type() -> Self {
+        Self::MODE
+    }
+
+    /// Common stat fields plus allocated blocks for hard-link-aware accounting.
+    pub fn disk_usage() -> Self {
+        Self::stat() | Self::BLOCKS
+    }
+
+    /// Access, modification and status-change times.
+    pub fn timestamps() -> Self {
+        Self::ATIME | Self::MTIME | Self::CTIME
+    }
+
+    /// Unix stat projection including ownership, allocation and timestamps.
+    /// Use `stat()` for just the basic size, type and identity fields.
+    pub fn unix_stat() -> Self {
+        Self::disk_usage() | Self::timestamps() | Self::UID | Self::GID | Self::RDEV
+    }
+
     /// Request both parts of an underlying filesystem object identity.
     pub fn identity() -> AttrMask {
         AttrMask::FILEID | AttrMask::FS_ID

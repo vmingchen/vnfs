@@ -32,7 +32,7 @@ int vfsi_vlist(struct vfsi_fs *fs, const char *const *dirs,
     struct vfsi_dir_cursor **seeds, size_t count, const struct vfsi_listing_options *options, uint32_t flags,
     vfsi_vlist_cb cb, void *data, struct vfsi_listing_result *results)
 {
-    if (!(flags & VFSI_LIST_IDENTITIES) && options->attributes != VFSI_ATTR_MODE) {
+    if ((flags & VFSI_LIST_CHILDREN) && options->optional_attributes) {
         fprintf(stderr, "test: rsync listing overflow\n");
         return options->max_entries < 200001 ? EFBIG : EINVAL;
     }
