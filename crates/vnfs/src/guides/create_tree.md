@@ -39,6 +39,40 @@ fn publish(fs: &impl Vfsi) -> VResult<()> {
 }
 ```
 
+To import an entire source directory, use `add_tree("assets", "templates")`.
+This adds the contents of `templates` under `assets`, including empty directories
+and symbolic links. Use an empty prefix to import directly at the build root.
+Set the build mode and limits first. Discovery, batched readability checks and
+link reads run immediately. File contents are copied during `build()`.
+Keep inputs independent of outputs and stable until the build completes.
+
+To share a plan across sources, use `add_trees_with`. The callback receives
+each destination relative to the build root and the corresponding source
+entry. Select `TreeImport::WithAttrs` to apply explicit metadata. Skipping
+a directory still visits its children.
+
+```rust
+use vnfs::directory::{TreeImport, TreeImportOptions};
+use vnfs::prelude::*;
+
+fn package(fs: &impl Vfsi) -> VResult<()> {
+    let roots = [("docs", "manual"), ("images", "art")];
+    fs.tree_builder("release")
+        .add_trees_with(&roots, TreeImportOptions::new(), |name, _| {
+            Ok(if name.ends_with("draft.txt") {
+                TreeImport::Skip
+            } else {
+                TreeImport::Copy
+            })
+        })
+        .build()
+}
+```
+
+By default each regular file is independent. To preserve hard links between
+selected files across roots, use `TreeImportOptions::new().with_hard_links(true)`.
+All linked names share the first selected file's attributes.
+
 To reproduce a directory layout, declare links and final attributes in the
 same plan. File attributes apply after writing. Directories are finalized
 from the deepest level back to the root, so creating children does not

@@ -1117,3 +1117,117 @@ fn ambiguous_stage_publication_does_not_unlink_a_new_occupant() {
     assert_eq!(std::fs::read(reused.unwrap()).unwrap(), b"other writer");
     assert_eq!(std::fs::read(root.join("dst")).unwrap(), b"source");
 }
+
+#[test]
+fn tree_import_defers_writes_and_preserves_empty_dirs_and_dangling_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("in/empty")).unwrap();
+    std::fs::write(root.join("in/source"), b"source").unwrap();
+    std::os::unix::fs::symlink("../missing", root.join("in/link")).unwrap();
+    let fs = Posix::new(root).unwrap();
+    let plan = fs
+        .tree_builder("out")
+        .add_tree("", "in")
+        .add_file("extra", b"extra");
+    plan.status().unwrap();
+    assert!(!root.join("out").exists());
+    plan.build().unwrap();
+    assert!(root.join("out/empty").is_dir());
+    assert_eq!(std::fs::read(root.join("out/source")).unwrap(), b"source");
+    assert_eq!(
+        std::fs::read_link(root.join("out/link")).unwrap(),
+        std::path::Path::new("../missing")
+    );
+    assert_eq!(std::fs::read(root.join("out/extra")).unwrap(), b"extra");
+}
+
+#[test]
+fn tree_import_filters_and_preserves_hard_links_across_roots() {
+    use std::os::unix::fs::MetadataExt;
+    use vnfs::directory::{Attributes, TreeImport, TreeImportOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("a")).unwrap();
+    std::fs::create_dir(root.join("b")).unwrap();
+    std::fs::write(root.join("a/keep"), b"data").unwrap();
+    std::fs::write(root.join("a/skip"), b"skip").unwrap();
+    std::fs::hard_link(root.join("a/keep"), root.join("b/other")).unwrap();
+    let fs = Posix::new(root).unwrap();
+    fs.tree_builder("out")
+        .add_trees_with(
+            &[("one", "a"), ("two", "b")],
+            TreeImportOptions::new()
+                .with_fields(Attributes::SIZE)
+                .with_hard_links(true),
+            |name, entry| {
+                if entry.attrs().is_file() {
+                    assert_eq!(entry.attrs().len(), Some(4));
+                }
+                Ok(if name.ends_with("skip") {
+                    TreeImport::Skip
+                } else {
+                    TreeImport::Copy
+                })
+            },
+        )
+        .build()
+        .unwrap();
+    assert!(!root.join("out/one/skip").exists());
+    let inode = |path| std::fs::metadata(root.join(path)).unwrap().ino();
+    assert_eq!(inode("out/one/keep"), inode("out/two/other"));
+    assert_ne!(inode("out/one/keep"), inode("a/keep"));
+}
+
+#[test]
+fn tree_import_refuses_overlaps_and_bad_inputs_before_build() {
+    use vnfs::directory::{TreeImport, TreeImportOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("in/empty")).unwrap();
+    std::fs::write(root.join("in/source"), b"source").unwrap();
+    std::os::unix::fs::symlink("in", root.join("link")).unwrap();
+    let fs = Posix::new(root).unwrap();
+    for plan in [
+        fs.tree_builder("out").add_tree("nested", "link"),
+        fs.tree_builder("out").add_tree("nested", "in/source"),
+        fs.tree_builder("out").add_tree("../invalid", "in"),
+        fs.tree_builder("in/sub").add_tree("", "in"),
+        fs.tree_builder("out")
+            .with_options(TreeOptions::new().with_max_entries(1))
+            .add_tree("nested", "in"),
+        fs.tree_builder("out").add_trees_with(
+            &[("a", "in"), ("b", "out/a/sub")],
+            TreeImportOptions::default(),
+            |_, _| Ok(TreeImport::Copy),
+        ),
+        fs.tree_builder("out").add_trees_with(
+            &[("a", "in")],
+            TreeImportOptions::default(),
+            |_, _| Err(ErrorKind::Unsupported.into()),
+        ),
+    ] {
+        assert!(plan.status().is_err());
+        assert!(plan.build().is_err());
+        assert!(!root.join("out").exists());
+        assert!(!root.join("in/sub").exists());
+    }
+}
+
+#[test]
+fn empty_import_locks_build_mode_and_options_before_destructive_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("out/src")).unwrap();
+    let fs = Posix::new(root).unwrap();
+    let plan = fs.tree_builder("out").add_tree("dst", "out/src");
+    plan.status().unwrap();
+    assert!(plan.with_mode(TreeBuildMode::Replace).build().is_err());
+    assert!(root.join("out/src").is_dir());
+    assert!(!root.join("out/dst").exists());
+
+    let empty = fs.tree_builder("other").add_tree("", "out/src");
+    empty.status().unwrap();
+    assert!(empty.with_options(TreeOptions::new()).build().is_err());
+    assert!(!root.join("other").exists());
+}

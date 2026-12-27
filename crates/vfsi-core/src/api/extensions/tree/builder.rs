@@ -1,5 +1,7 @@
+mod import;
 use super::*;
 use crate::{IndexedError, VResult};
+pub use import::{TreeImport, TreeImportOptions};
 use std::{borrow::Cow, collections::BTreeMap};
 
 pub(super) enum Client<'a, F: ?Sized> {
@@ -76,6 +78,7 @@ pub struct TreeBuilder<'a, F: Vfsi + ?Sized> {
     sources: HashSet<PathBuf>,
     root: PathBuf,
     entries: Vec<TreeEntry<'a>>,
+    imported: bool,
     options: TreeOptions,
     remaining: TreeOptions,
     error: Option<IndexedError>,
@@ -102,6 +105,7 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
             sources: HashSet::new(),
             root: root.to_owned(),
             entries: Vec::new(),
+            imported: false,
             options: TreeOptions::new(),
             remaining: TreeOptions::new(),
             error: None,
@@ -119,7 +123,7 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
 
     /// Set limits and build mode before adding any entries.
     pub fn with_options(mut self, options: TreeOptions) -> Self {
-        if !self.entries.is_empty() {
+        if self.imported || !self.entries.is_empty() {
             self.error.get_or_insert_with(|| {
                 IndexedError::unattributed(IoError::new(
                     ErrorKind::InvalidInput,
@@ -132,9 +136,9 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         self
     }
 
-    /// Select a destination policy before streaming. Defaults to [TreeBuildMode::MergeStrict].
+    /// Select a destination policy before importing trees or streaming. Defaults to [TreeBuildMode::MergeStrict].
     pub fn with_mode(mut self, mode: TreeBuildMode) -> Self {
-        if self.stage.is_some() {
+        if self.imported || self.stage.is_some() {
             self.error
                 .get_or_insert_with(|| IndexedError::unattributed(invalid()));
         }

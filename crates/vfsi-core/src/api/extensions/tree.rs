@@ -12,7 +12,7 @@ use std::{
 
 mod builder;
 mod finish;
-pub use builder::TreeBuilder;
+pub use builder::{TreeBuilder, TreeImport, TreeImportOptions};
 mod publication;
 use publication::Stage;
 mod sources;
