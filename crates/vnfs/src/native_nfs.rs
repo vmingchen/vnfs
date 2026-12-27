@@ -105,7 +105,7 @@ impl Nfs {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NfsMount {
-    inner: vfsi_nfs::mount::NfsMount,
+    pub(crate) inner: vfsi_nfs::mount::NfsMount,
 }
 #[cfg(target_os = "linux")]
 impl NfsMount {

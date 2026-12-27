@@ -37,9 +37,19 @@ pub struct NfsMount {
     resolved_root: Option<vfsi_core::FsObjId>,
 }
 
+/// One mount discovery batch. Connections still revalidate the snapshot.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct MountTable(Option<Vec<u8>>);
+
 impl NfsMount {
     pub fn discover(path: impl AsRef<Path>) -> IoResult<Self> {
-        let requested = path.as_ref();
+        Self::discover_with_table(path.as_ref(), &mut MountTable::default())
+    }
+
+    /// Share a mount table snapshot across a single discovery batch.
+    #[doc(hidden)]
+    pub fn discover_with_table(requested: &Path, table: &mut MountTable) -> IoResult<Self> {
         if !requested.is_absolute() {
             return Err(vfsi_core::internal::errors::with_context(
                 std::io::Error::from(std::io::ErrorKind::InvalidInput),
@@ -61,8 +71,13 @@ impl NfsMount {
             ));
         }
         let id = path_mount_id(&path).ok_or_else(|| unsupported(&path))?;
-        let table = fs::read("/proc/self/mountinfo").map_err(|_| unsupported(&path))?;
-        let info = find_mount(&table, id, &path)?;
+        let snapshot = match &mut table.0 {
+            Some(bytes) => bytes,
+            None => table
+                .0
+                .insert(fs::read("/proc/self/mountinfo").map_err(|_| unsupported(&path))?),
+        };
+        let info = find_mount(snapshot, id, &path)?;
         let suffix = path
             .strip_prefix(&info.mount_point)
             .map_err(|_| unsupported(&path))?;

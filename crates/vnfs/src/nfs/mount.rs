@@ -79,3 +79,136 @@ impl NfsMountSession {
         self.paths.local_path(path)
     }
 }
+
+/// Operands sharing one mount and credential snapshot, in input order.
+#[derive(Debug)]
+pub struct MountGroup {
+    mount: NfsMount,
+    indices: Vec<usize>,
+}
+
+impl MountGroup {
+    /// The original operand positions, including duplicates.
+    pub fn indices(&self) -> &[usize] {
+        &self.indices
+    }
+
+    /// Expand to the mount root. Connecting revalidates the snapshot.
+    pub fn mount_root(&self) -> IoResult<NfsMount> {
+        self.mount.clone().into_mount_root()
+    }
+
+    /// Restore group results to the caller's original operand positions.
+    /// A length mismatch leaves the output unchanged.
+    pub fn scatter<T>(&self, values: Vec<T>, output: &mut [T]) -> IoResult<()> {
+        if values.len() != self.indices.len()
+            || self.indices.last().is_some_and(|&i| i >= output.len())
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        for (&index, value) in self.indices.iter().zip(values) {
+            output[index] = value;
+        }
+        Ok(())
+    }
+}
+
+/// Successful groups and individual discovery failures, indexed by input.
+#[derive(Debug, Default)]
+pub struct MountGroups {
+    /// Groups in order of first occurrence.
+    pub groups: Vec<MountGroup>,
+    /// Paths requiring individual handling, including unsupported mounts.
+    pub errors: Vec<(usize, std::io::Error)>,
+}
+
+impl NfsMount {
+    /// Group existing operands for batched access using one Linux mount table
+    /// snapshot. This does not open sessions. Use each group's
+    /// mount root to map its original paths with the same resolution policy.
+    pub fn group_paths(paths: &[impl AsRef<Path>], policy: ResolvePath) -> MountGroups {
+        let mut result = MountGroups::default();
+        let mut table = vfsi_nfs::mount::MountTable::default();
+        let mut seen = std::collections::HashMap::new();
+        for (i, path) in paths.iter().enumerate() {
+            let operand = path.as_ref().as_os_str();
+            if let Some(&Err(index)) = seen.get(operand) {
+                let (_, error): &(usize, std::io::Error) = &result.errors[index];
+                let copy = error
+                    .raw_os_error()
+                    .map(std::io::Error::from_raw_os_error)
+                    .unwrap_or_else(|| std::io::Error::new(error.kind(), error.to_string()));
+                result.errors.push((i, copy));
+                continue;
+            }
+            if let Some(&Ok(index)) = seen.get(operand) {
+                let group: &mut MountGroup = &mut result.groups[index];
+                group.indices.push(i);
+                continue;
+            }
+            let discovered = policy.split_operand(path).and_then(|(base, _)| {
+                let inner = vfsi_nfs::mount::NfsMount::discover_with_table(&base, &mut table)?;
+                if inner.local_path() != base {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+                }
+                Ok(Self { inner })
+            });
+            match discovered {
+                Err(error) => {
+                    seen.insert(operand, Err(result.errors.len()));
+                    result.errors.push((i, error));
+                }
+                Ok(mount) => {
+                    let index = result
+                        .groups
+                        .iter()
+                        .position(|g| g.mount.same_mount(&mount))
+                        .unwrap_or_else(|| {
+                            result.groups.push(MountGroup {
+                                mount,
+                                indices: Vec::new(),
+                            });
+                            result.groups.len() - 1
+                        });
+                    seen.insert(operand, Ok(index));
+                    result.groups[index].indices.push(i);
+                }
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires two NFS mounts"]
+    fn live_group_and_scatter() {
+        let a = std::env::var("VFSI_NFS_TEST_MOUNT").unwrap();
+        let b = std::env::var("VFSI_NFS_TEST_MOUNT_RO").unwrap();
+        let paths = ["/proc", &a, &b, &a];
+        let result = NfsMount::group_paths(&paths, ResolvePath::Follow);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.groups.len(), 2);
+        let mut out = [0; 4];
+        let first = &result.groups[0];
+        assert!(first.scatter(vec![9], &mut out).is_err());
+        assert!(first.scatter(vec![1, 3], &mut out[..3]).is_err());
+        assert_eq!(out, [0; 4]);
+        first.scatter(vec![1, 3], &mut out).unwrap();
+        result.groups[1].scatter(vec![2], &mut out).unwrap();
+        assert_eq!(out, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn grouping_keeps_failed_positions() {
+        let paths = ["/proc/self/no-such-vnfs-file", "/proc", "/proc"];
+        let result = NfsMount::group_paths(&paths, ResolvePath::Follow);
+        assert!(result.groups.is_empty());
+        assert_eq!(
+            result.errors.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+    }
+}
