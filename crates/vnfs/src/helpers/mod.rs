@@ -24,3 +24,8 @@ pub use data::{WriterCopyOptions, copy_to_writer, copy_to_writers};
 
 mod path;
 pub use path::{MappedPaths, OperandPaths, PathMapper, ResolvePath};
+
+#[cfg(unix)]
+mod metadata;
+#[cfg(unix)]
+pub use metadata::Metadata;
