@@ -200,3 +200,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Aggregate directories while walking
+
+Use [DirectoryFold] when each directory needs a subtotal, even if the backend
+interleaves pages from different branches. This example counts non-directory
+entries under each directory and merges child totals into the parent.
+
+```rust,no_run
+use vnfs::directory::{ListDirControl, TraversalCompletion};
+use vnfs::helpers::DirectoryFold;
+use vnfs::{Vfsi, VfsiExt};
+
+fn count(fs: &impl Vfsi) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut counts = DirectoryFold::new("/", 0usize);
+    let done = fs.walk_pages(&["/"], fs.limits().walk_options(), |index, page| {
+        let positions = counts.positions(index, &page)?;
+        for (pos, entry) in positions.zip(page.entries) {
+            let (path, attrs) = entry.into_parts();
+            if attrs.is_dir() {
+                counts.admit(pos, path, 0)?;
+            } else {
+                *counts.parent_mut(pos)? += 1;
+            }
+        }
+        Ok(ListDirControl::Continue)
+    })?;
+    if done != [TraversalCompletion::Complete] {
+        return Err("walk stopped early".into());
+    }
+    Ok(counts.reduce(|parent, child, _depth| {
+        *parent += child;
+        Ok(())
+    })?)
+}
+```
+
+The example counts each hard link separately. Use
+[DirectoryFold::depth_first_key] to choose which occurrence to count when
+a link should belong to its first directory in depth-first order.

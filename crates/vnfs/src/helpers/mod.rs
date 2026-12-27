@@ -17,6 +17,8 @@ pub use transfer::{
     copy_files_between, copy_items, copy_items_with_progress, copy_tree, copy_tree_with_progress,
     move_items, move_items_with_progress,
 };
+mod fold;
+pub use fold::{DirectoryFold, EntryPosition};
 mod stats;
 pub use stats::{TreeStats, tree_stats};
 mod data;
