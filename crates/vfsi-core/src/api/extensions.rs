@@ -175,6 +175,8 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`vread`](Self::vread) | Read multiple complete files as bytes in input order. |
 /// | [`vread_each`](Self::vread_each) | Read whole files and keep each successful file alongside any errors. |
 /// | [`vread_each_with`](Self::vread_each_with) | Read whole files with one outcome per path under a shared byte limit. |
+/// | [`vprefetch`](Self::vprefetch) | Read eligible small files and keep metadata for skipped entries. |
+/// | [`vprefetch_entries`](Self::vprefetch_entries) | Reuse directory metadata when selecting files to read. |
 /// | [`vread_with`](Self::vread_with) | Read multiple complete files under a shared byte budget. |
 /// | [`vread_to_strings`](Self::vread_to_strings) | Read multiple complete files as UTF-8 text in input order. |
 /// | [`vread_to_strings_with`](Self::vread_to_strings_with) | Read multiple UTF-8 files under a shared byte budget. |

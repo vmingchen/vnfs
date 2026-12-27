@@ -10,7 +10,7 @@ measurements. Small differences need confirmation on release builds.
 
 Both servers exported matching read-only fixtures on loopback. Native used
 NFSv4.2. Delayed used separate NFSv4.1 mounts through a TCP proxy sleeping
-1 ms per server response chunk. Compare within a column only. Git fell back
+1 ms per server response chunk. Compare within a column only. Git fsck fell back
 to native enumeration on Ganesha with errno 95, so those runs are excluded.
 The harness required vector listing traces for Git and rsync, the completion
 marker for find, and prefetch traces for cp. The du timings include CLI
@@ -64,3 +64,76 @@ Separate 24-pair client CPU medians increased from 22.21 to 22.87 ms and
 22.14 to 22.80 ms. The 50-level fixture had 12 files per level.
 All 14 du traversal tests passed. Reconsider numbering if a backend can
 supply IDs directly and eliminate the application's path lookup.
+
+A further 12-pair run requiring the direct-client RPC counter on every du
+invocation confirmed the decision. Client CPU times on the wide fixture were
+21.71 → 22.55 ms and 22.11 → 23.05 ms. Wall times were 32.45 → 33.04 ms
+and 27.95 → 28.50 ms.
+
+## Round 9 decision
+
+Keep the two application-specific queues. The experimental C SDK queue
+borrowed paths, cursor slots and row counters, staged up to 24 directories
+per group, rejected duplicate cursor owners and submitted one bounded
+listing per group. The applications owned the resulting rows. This preserved
+independent consumption without a second copy. It saved 13 lines in rsync
+and 18 in Git but added 63 lines to the header. The application still had
+to own its byte accounting, child selection, eviction and fallback.
+
+The first version classified incomplete delivery as a connection failure
+in Git. Separating dispatch errors from local validation failures restored
+group-only retry. The corrected prototype passed both ports' parity tests.
+Git's queue measurements use count-objects -v to isolate enumeration.
+The table shows medians of 12 pairs in milliseconds.
+
+| Workload | Test server | Ganesha | Delayed test server | Delayed Ganesha |
+|---|---:|---:|---:|---:|
+| rsync, 60 directories | 46.31 → 48.63 | 42.35 → 51.13 | 63.26 → 81.59 | 59.80 → 60.61 |
+| rsync, 400 directories | 61.39 → 62.38 | 57.44 → 66.24 | 109.52 → 104.58 | 106.71 → 100.30 |
+| Git, 256 fanouts | 28.36 → 28.98 | — | 63.50 → 63.81 | — |
+
+Client CPU on the wide rsync fixture was 29.33 → 30.28 ms and
+29.43 → 29.53 ms. Neither port showed a consistent benefit. The shared
+completion check from round 3 remains useful without coupling retry policy
+to callback selection or fixing queue capacity in the SDK.
+
+## Port size and compatibility
+
+Across rounds 1–7, the upstream-relative production source diffs shrank
+by 86 net lines in coreutils and 97 in findutils. Git grew by 69 and rsync
+by 13. These counts cover Rust and C source and headers, excluding separate
+test, support and contrib trees. Inline Rust tests are included. The C ports
+retain compatibility with the older headers and runtime. Git gains
+independent per-file outcomes and direct indexing while supporting the
+previous path-based callback. Temporary Rust dependency paths must be
+replaced when the crates are published.
+
+## Final comparison
+
+The retained builds were compared with the original binaries. The first
+five rows use ten pairs after compilation finished, with direct-client
+RPC diagnostics enabled. The Git fsck row uses three pairs, with prefetch
+enabled and the indexed callback confirmed in the final build. The Git
+measurements came from a separate pass that began during port testing.
+
+| Workload | Test server | Ganesha | Delayed test server | Delayed Ganesha |
+|---|---:|---:|---:|---:|
+| cp | 36.96 → 37.60 | 38.47 → 38.60 | 54.00 → 57.12 | 54.58 → 55.10 |
+| ls | 24.84 → 24.33 | 52.38 → 51.00 | 41.36 → 41.02 | 157.33 → 155.44 |
+| find | 32.66 → 33.55 | 32.28 → 32.56 | 118.07 → 118.12 | 116.26 → 118.61 |
+| du | 20.69 → 20.62 | 17.22 → 17.73 | 37.38 → 38.17 | 35.52 → 34.87 |
+| rsync | 45.82 → 56.16 | 44.13 → 42.49 | 72.10 → 62.63 | 80.63 → 79.68 |
+| Git fsck | 1674 → 1433 | — | 1850 → 1761 | — |
+
+A separate 40-pair rsync run gave native medians of 52.13 → 47.18 ms
+and 42.56 → 43.06 ms. Client CPU medians over 20 pairs were
+19.66 → 19.62 ms and 19.84 → 19.80 ms. The variability limits conclusions
+about rsync wall time. The Rust changes primarily simplify application code.
+In particular, the small increases for find and cp merit release-profile
+testing before drawing performance conclusions.
+
+Both original and final Git fsck runs on Ganesha retried all 11 fanout
+groups through the native filesystem. The names-only prune-packed -n
+workload did use direct listing. Its round 9 queue comparison over eight
+pairs was 19.29 → 19.25 ms native and 54.65 → 55.69 ms delayed.
+It does not exercise whole-file prefetch.
