@@ -783,14 +783,9 @@ pub unsafe extern "C" fn vfsi_vread_each(
                 Err(e) => fail_batch!(results, vfsi_result::from_cause(&e, Some(i)), false),
             }
         }
-        let reads = lock_or_io(&fs.fs).and_then(|mut backend| {
-            backend.vread_all_with_options_impl(
-                &files,
-                vfsi_sync::ReadAllOptions::new().with_max_total_bytes(max_total_bytes),
-            )
-        });
+        let reads = whole_file_reads(fs, &files, max_total_bytes);
         let reads = match reads {
-            Ok(reads) => vfsi_core::internal::vec_result_slots(Ok(reads), count),
+            Ok(reads) => reads,
             Err(error) => fail_batch!(results, vfsi_result::from_error(error), false),
         };
         if let Err(error) = check_read_budget(reads.iter().flatten(), max_total_bytes) {
@@ -814,5 +809,151 @@ pub unsafe extern "C" fn vfsi_vread_each(
             .collect();
         unit_results("vread_each", results, Ok(statuses), |_| {});
         vfsi_result::success(count)
+    })
+}
+
+fn whole_file_reads(
+    fs: &vfsi_fs,
+    files: &[FileOperand],
+    max_total_bytes: usize,
+) -> IoResult<Vec<vfsi_core::OpResult<Vec<u8>>>> {
+    let reads = lock_or_io(&fs.fs)?.vread_all_with_options_impl(
+        files,
+        vfsi_sync::ReadAllOptions::new().with_max_total_bytes(max_total_bytes),
+    )?;
+    let reads = vfsi_core::internal::vec_result_slots(Ok(reads), files.len());
+    Ok(reads)
+}
+
+/// One prefetch operand and independently owned output. Null path or attrs,
+/// missing MODE or SIZE, nonregular and over-budget entries are skipped (null data,
+/// zero error). An empty success owns a non-null pointer with length zero.
+/// Free each non-null data pointer with free(), including on batch error.
+#[repr(C)]
+pub struct vfsi_prefetch_op {
+    pub path: *const c_char,
+    pub attrs: *const vfsi_attrs,
+    pub data: *mut u8,
+    pub len: usize,
+    pub err_no: c_int,
+}
+
+/// Read small regular files selected by existing directory metadata, in
+/// bounded batches of up to 4096. A zero total disables prefetch. Each
+/// delivery reduces *remaining by actual bytes. A per-file error leaves
+/// other results usable. A nonzero return is a batch errno. Earlier batches
+/// can have succeeded. Listing metadata is a hint, paths may have changed.
+/// max_file_bytes limits admission and delivery, not bytes read after growth.
+///
+/// # Safety
+/// Supply a live fs, count initialized writable ops, and a disjoint writable
+/// remaining-byte counter. Non-null path and attrs inputs must be readable
+/// for the entire call. Paths are NUL-terminated. Free any previous payloads
+/// before reusing the array.
+#[no_mangle]
+pub unsafe extern "C" fn vfsi_vprefetch_entries(
+    fs: *mut vfsi_fs,
+    ops: *mut vfsi_prefetch_op,
+    count: usize,
+    remaining: *mut usize,
+    max_file_bytes: usize,
+) -> c_int {
+    ffi_guard!(libc::EIO, {
+        if count == 0 {
+            return 0;
+        }
+        if ops.is_null() || count > isize::MAX as usize / std::mem::size_of::<vfsi_prefetch_op>() {
+            return libc::EINVAL;
+        }
+        // SAFETY: the caller provides count exclusive initialized operations.
+        let ops = unsafe { std::slice::from_raw_parts_mut(ops, count) };
+        for op in ops.iter_mut() {
+            op.data = std::ptr::null_mut();
+            op.len = 0;
+            op.err_no = 0;
+        }
+        // SAFETY: disjoint live inputs per the public contract.
+        let (Some(fs), Some(remaining)) = (unsafe { fs.as_ref() }, unsafe { remaining.as_mut() })
+        else {
+            return libc::EINVAL;
+        };
+        let mut files = Vec::new();
+        let mut indices = Vec::new();
+        let mut start = 0;
+        while start < count && *remaining != 0 {
+            let mut available = *remaining;
+            while start < count && files.len() < 4096 {
+                let index = start;
+                start += 1;
+                let op = &mut ops[index];
+                if op.path.is_null() || op.attrs.is_null() {
+                    continue;
+                }
+                // SAFETY: the supplied metadata and path stay readable.
+                let attrs = unsafe { &*op.attrs };
+                if attrs.abi_version != VFSI_ABI_VERSION
+                    || (attrs.struct_size as usize) < std::mem::size_of::<vfsi_attrs>()
+                {
+                    op.err_no = libc::EINVAL;
+                    continue;
+                }
+                let required = VFSI_ATTR_SIZE | VFSI_ATTR_MODE;
+                if attrs.returned & required != required || attrs.ftype != VFSI_FTYPE_REGULAR {
+                    continue;
+                }
+                let mut next = available;
+                if !vfsi_core::internal::admit_prefetch(Some(attrs.size), max_file_bytes, &mut next)
+                {
+                    continue;
+                }
+                // SAFETY: non-null terminated input string per contract.
+                match callback_file_operand(fs, unsafe { CStr::from_ptr(op.path) }) {
+                    Ok(file) => {
+                        files.push(file);
+                        indices.push(index);
+                        available = next;
+                    }
+                    Err(e) => op.err_no = vf_code(&e),
+                }
+            }
+            if files.is_empty() {
+                break;
+            }
+            let reads = match whole_file_reads(fs, &files, *remaining) {
+                Ok(reads) => reads,
+                Err(e) => return vf_code(&e),
+            };
+            if let Err(error) = check_read_budget(reads.iter().flatten(), *remaining) {
+                return vf_code(&error);
+            }
+            files.clear();
+            for (index, read) in indices.drain(..).zip(reads) {
+                let op = &mut ops[index];
+                let data = match read {
+                    Ok(data) if data.len() <= max_file_bytes => data,
+                    Ok(_) => {
+                        op.err_no = libc::EFBIG;
+                        continue;
+                    }
+                    Err(e) => {
+                        op.err_no = vf_code(e.cause());
+                        continue;
+                    }
+                };
+                // SAFETY: malloc provides storage independent of Rust's global
+                // allocator. The caller owns it even for an empty success.
+                let dst = unsafe { libc::malloc(data.len().max(1)) }.cast::<u8>();
+                if dst.is_null() {
+                    op.err_no = libc::ENOMEM;
+                    continue;
+                }
+                // SAFETY: distinct allocation holds at least data.len() bytes.
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+                op.data = dst;
+                op.len = data.len();
+                *remaining -= data.len();
+            }
+        }
+        0
     })
 }

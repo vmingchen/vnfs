@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(handle && vfsi_dynamic_load(&api, handle) == 0);
     assert(api.vlist && api.listing_free);
-    assert(api.vread_each && vfsi_has_directory_cursors(&api));
+    assert(api.vprefetch_entries && api.vread_each && vfsi_has_directory_cursors(&api));
     assert(!dlsym(handle, "vfsi_listdirs") && !dlsym(handle, "vfsi_listdirs_with_ids"));
     assert(!dlsym(handle, "vfsi_listdirs_from_cursors") &&
            !dlsym(handle, "vfsi_listdirs_from_cursors_with_ids"));
@@ -33,3 +33,7 @@ cc -Wall -Wextra -Werror "$root/bindings/c/tests/abi-v4-client.c" \
 mkdir "$work/root"
 printf abc >"$work/root/input"
 "$work/layout-client" "$work/root"
+: >"$work/root/empty"
+cc -std=c11 -Wall -Wextra -Werror -I "$root/bindings/c/include" \
+    "$root/bindings/c/tests/prefetch.c" "$library" -Wl,-rpath,"$(dirname "$library")" -o "$work/prefetch"
+"$work/prefetch" "$work/root"

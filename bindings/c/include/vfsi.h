@@ -446,6 +446,20 @@ typedef void (*vfsi_indexed_read_paths_cb)(size_t index,
                                            void *userdata);
 
 /**
+ * One prefetch operand and independently owned output. Null path or attrs,
+ * missing MODE or SIZE, nonregular and over-budget entries are skipped (null data,
+ * zero error). An empty success owns a non-null pointer with length zero.
+ * Free each non-null data pointer with free(), including on batch error.
+ */
+typedef struct vfsi_prefetch_op {
+  const char *path;
+  const struct vfsi_attrs *attrs;
+  uint8_t *data;
+  size_t len;
+  int err_no;
+} vfsi_prefetch_op;
+
+/**
  * Independent I/O status from the optional extended vector symbols.
  * failure_state: 0=success, 1=not attempted, 2=failed, 3=unknown.
  * Counts live only in the corresponding operation's got/wrote field.
@@ -996,6 +1010,26 @@ struct vfsi_result vfsi_vread_each(struct vfsi_fs *fs,
                                    vfsi_indexed_read_paths_cb cb,
                                    void *userdata,
                                    struct vfsi_result *item_results);
+
+/**
+ * Read small regular files selected by existing directory metadata, in
+ * bounded batches of up to 4096. A zero total disables prefetch. Each
+ * delivery reduces *remaining by actual bytes. A per-file error leaves
+ * other results usable. A nonzero return is a batch errno. Earlier batches
+ * can have succeeded. Listing metadata is a hint, paths may have changed.
+ * max_file_bytes limits admission and delivery, not bytes read after growth.
+ *
+ * # Safety
+ * Supply a live fs, count initialized writable ops, and a disjoint writable
+ * remaining-byte counter. Non-null path and attrs inputs must be readable
+ * for the entire call. Paths are NUL-terminated. Free any previous payloads
+ * before reusing the array.
+ */
+int vfsi_vprefetch_entries(struct vfsi_fs *fs,
+                           struct vfsi_prefetch_op *ops,
+                           size_t count,
+                           size_t *remaining,
+                           size_t max_file_bytes);
 
 /**
  * Independent positioned reads. A successful return means the batch was accepted:

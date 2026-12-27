@@ -78,10 +78,8 @@ pub(super) fn read<'a, F: Vfsi + ?Sized>(
     for (index, (path, attrs)) in entries.enumerate() {
         out.push(attrs.map(|attrs| {
             if attrs.is_file()
-                && let Some(size) = attrs.len().and_then(|n| usize::try_from(n).ok())
-                && size <= options.per_file.min(remaining)
+                && crate::internal::admit_prefetch(attrs.len(), options.per_file, &mut remaining)
             {
-                remaining -= size;
                 paths.push(path);
                 indices.push(index);
             }

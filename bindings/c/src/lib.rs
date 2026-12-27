@@ -143,7 +143,8 @@ pub use cache::vfsi_nfs_enable_read_cache;
 mod io;
 mod io_outcomes;
 pub use io::{
-    vfsi_pread, vfsi_preadv, vfsi_pwrite, vfsi_pwritev, vfsi_read_streamv, vfsi_vread_each,
+    vfsi_pread, vfsi_preadv, vfsi_prefetch_op, vfsi_pwrite, vfsi_pwritev, vfsi_read_streamv,
+    vfsi_vprefetch_entries, vfsi_vread_each,
 };
 pub use io_outcomes::{vfsi_preadv_ex, vfsi_pwritev_ex};
 mod namespace;

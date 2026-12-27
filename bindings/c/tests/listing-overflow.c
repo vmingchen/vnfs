@@ -23,10 +23,9 @@ int vfsi_nfs_open_mount_export(const char *host, const char *root, const char *m
 { return REAL(vfsi_nfs_open_mount_export)(host, root, mount, out); }
 void vfsi_free(struct vfsi_fs *fs) { REAL(vfsi_free)(fs); }
 void vfsi_dir_cursor_free(struct vfsi_dir_cursor *c) { REAL(vfsi_dir_cursor_free)(c); }
-struct vfsi_result vfsi_vread_each(struct vfsi_fs *fs, const char *const *paths,
-    size_t count, size_t total, size_t limit, vfsi_indexed_read_paths_cb cb,
-    void *data, struct vfsi_result *results)
-{ return REAL(vfsi_vread_each)(fs, paths, count, total, limit, cb, data, results); }
+int vfsi_vprefetch_entries(struct vfsi_fs *fs, struct vfsi_prefetch_op *ops, size_t count,
+    size_t *remaining, size_t limit)
+{ return REAL(vfsi_vprefetch_entries)(fs, ops, count, remaining, limit); }
 
 int vfsi_vvisit(struct vfsi_fs *fs, const char *const *dirs,
     struct vfsi_dir_cursor **seeds, size_t count, const struct vfsi_listing_options *options, uint32_t flags,

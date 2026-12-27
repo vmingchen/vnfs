@@ -8,6 +8,19 @@ pub use crate::write::WriteRequest;
 
 use crate::IoResult;
 
+/// Reserve one whole-file prefetch candidate in input order. A skipped
+/// candidate leaves its budget available to subsequent files.
+pub fn admit_prefetch(size: Option<u64>, per_file: usize, remaining: &mut usize) -> bool {
+    let Some(n) = size.and_then(|n| usize::try_from(n).ok()) else {
+        return false;
+    };
+    if n > per_file.min(*remaining) {
+        return false;
+    }
+    *remaining -= n;
+    true
+}
+
 /// A pathname and its observed metadata for comparing filesystem identities.
 pub type ObservedObject<'a> = (&'a std::path::Path, &'a crate::Attrs);
 

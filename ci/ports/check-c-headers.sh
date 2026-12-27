@@ -12,7 +12,6 @@ cat >"$work/headers.c" <<'C'
 #include <vfsi_dynamic.h>
 #include <vfsi_mount.h>
 #include <vfsi_posix.h>
-#include <vfsi_prefetch.h>
 #include <vfsi_snapshot.h>
 #if !defined(VFSI_ABI_VERSION) || VFSI_ABI_VERSION != 4
 #error "Expected VFSI ABI version 4"
@@ -24,7 +23,7 @@ for standard in c99 c11; do
 done
 "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror -x c++ \
     -I "$root/bindings/c/include" -fsyntax-only "$work/headers.c"
-for test in posix-fields dynamic-loader snapshot prefetch; do
+for test in posix-fields dynamic-loader snapshot; do
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
         -I "$root/bindings/c/include" "$root/bindings/c/tests/$test.c" -o "$work/$test"
     "$work/$test"

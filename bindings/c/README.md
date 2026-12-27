@@ -294,12 +294,12 @@ together in input order.
 
 ### Prefetch from existing metadata
 
-Include `vfsi_prefetch.h` and call `vfsi_vprefetch_entries` with an entry
-selector and a content callback. The helper skips unknown sizes, special files
-and files over budget. Successful callbacks use the original index. Supply
-distinct remaining-byte and delivered-count outputs. Reuse the remaining
-budget across groups and keep ordinary reads available for misses. Paths can
-change between listing and reading.
+Pass an array of `vfsi_prefetch_op` to `vfsi_vprefetch_entries`. Set each
+path and its listing attributes, leaving unwanted slots zeroed. Reuse the
+remaining byte counter across groups. Each successful slot owns a buffer
+compatible with `free()`, even for an empty file. Free every non-null buffer
+even after a batch error. A null pointer indicates a skip or an individual
+error (see `err_no`). Files may change between listing and reading.
 
 ## Independent I/O outcomes (optional symbols)
 
