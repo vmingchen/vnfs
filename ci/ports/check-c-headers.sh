@@ -6,9 +6,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/vfsi-c-headers.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 cat >"$work/headers.c" <<'C'
 #define _DEFAULT_SOURCE 1
+#define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 #include <vfsi.h>
 #include <vfsi_dynamic.h>
+#include <vfsi_mount.h>
 #include <vfsi_posix.h>
 #if !defined(VFSI_ABI_VERSION) || VFSI_ABI_VERSION != 4
 #error "Expected VFSI ABI version 4"

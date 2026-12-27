@@ -46,6 +46,16 @@ should require a `vfsi-c` version that packages it.
 On Linux, link applications that use this loader with `-ldl`; this is required
 on glibc versions before 2.34, where `dlsym` is provided by a separate library.
 
+## Open a mounted path
+
+Include `vfsi_mount.h` with POSIX.1-2008 declarations enabled. Call
+`vfsi_nfs_open_path(&api, path, NULL, &fs, &scope)` to inherit the kernel
+mount settings. For explicit overrides pass a `vfsi_mount_options` pointer
+and a canonical absolute path. Set `whole_mount` when traversal can leave
+the initial subtree. Explicit mappings return an owned root in `scope`.
+Recheck it with `vfsi_validate_mount` before reuse and free it with `free`.
+An automatic connection returns a null scope.
+
 ## Query multiple paths
 
 Given an open filesystem handle, pass both paths to `vfsi_statv` in one call.
