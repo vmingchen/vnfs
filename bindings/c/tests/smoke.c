@@ -10,8 +10,8 @@
 #include <unistd.h>
 
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(struct vfsi_attrs) == 104, "ABI-v3 attribute layout changed");
-_Static_assert(offsetof(struct vfsi_attrs, fileid) == 32, "ABI-v3 fileid offset changed");
+_Static_assert(sizeof(struct vfsi_attrs) == 104, "ABI-v4 attribute layout changed");
+_Static_assert(offsetof(struct vfsi_attrs, fileid) == 32, "ABI-v4 fileid offset changed");
 #endif
 
 static bool same_object(const struct vfsi_object_id *a, const struct vfsi_object_id *b)

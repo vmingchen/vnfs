@@ -23,18 +23,13 @@ if ! cmp -s "$fixture/expected" "$fixture/git-output"; then
     echo 'FAIL: Git accepted a truncated object scan' >&2
     failed=1
 fi
-# An older same-version ABI library lacks the new optional symbol. The port
-# must decline acceleration before presenting any scan results as complete.
-cc -shared -fPIC -DVFSI_TEST_OLD_ABI -I "$repo/bindings/c/include" \
-    "$repo/bindings/c/tests/listing-overflow.c" -ldl -o "$fixture/legacy.so"
-VFSI_LIBRARY="$fixture/legacy.so" "$gitbin" -C "$fixture/git" count-objects -v > "$fixture/legacy-output"
-cmp "$fixture/expected" "$fixture/legacy-output"
 mkdir -p "$fixture/source" "$fixture/destination"
 printf 'keep\n' > "$fixture/source/tail"
 cp "$fixture/source/tail" "$fixture/destination/tail"
 export VFSI_ROOT="$fixture" VFSI_MOUNT="$fixture"
 "$ports/vfsi-port-rsync/rsync" -r --delete --dry-run --itemize-changes \
-    "$fixture/source/" "$fixture/destination/" > "$fixture/rsync-output"
+    "$fixture/source/" "$fixture/destination/" > "$fixture/rsync-output" 2>"$fixture/rsync-error"
+grep -q "test: rsync listing overflow" "$fixture/rsync-error"
 if grep -q 'deleting.*tail' "$fixture/rsync-output"; then
     echo 'FAIL: rsync would delete a source file omitted by a truncated listing' >&2
     failed=1

@@ -1,4 +1,4 @@
-/* Standalone ABI-v3 consumer: link only libdl, never libvfsi_c.
+/* Standalone ABI-v4 consumer: link only libdl, never libvfsi_c.
  * Resolve both optional functions BEFORE choosing any I/O path. */
 #include "vfsi.h"
 #include "vfsi_dynamic.h"
@@ -22,19 +22,7 @@ struct operations {
     int (*open)(struct vfsi_fs *, const char *, int, uint32_t);
     int (*close)(struct vfsi_fs *, int);
     int (*remove)(struct vfsi_fs *, const char *);
-    struct vfsi_result (*preadv)(struct vfsi_fs *, struct vfsi_pread_op *, size_t, struct vfsi_result *);
-    struct vfsi_result (*pwritev)(struct vfsi_fs *, struct vfsi_pwrite_op *, size_t, struct vfsi_result *);
 };
-
-/* Catch a legacy signature drift without referring to a linked symbol. */
-#if defined(__GNUC__) || defined(__clang__)
-_Static_assert(__builtin_types_compatible_p(
-    __typeof__(((struct operations *)0)->preadv), __typeof__(&vfsi_preadv)),
-    "legacy preadv declaration differs from packaged header");
-_Static_assert(__builtin_types_compatible_p(
-    __typeof__(((struct operations *)0)->pwritev), __typeof__(&vfsi_pwritev)),
-    "legacy pwritev declaration differs from packaged header");
-#endif
 
 #define RESOLVE(name) assert(vfsi_dynamic_resolve(handle, "vfsi_" #name, \
                                 &ops.name, sizeof(ops.name)) == 0)
@@ -57,28 +45,6 @@ static void item(struct vfsi_io_result result, size_t index, uint32_t state)
     assert((result.status.category == VFSI_ERROR_NONE) == (state == VFSI_IO_SUCCESS));
     if (state == VFSI_IO_SUCCESS)
         assert(result.offset_known == 1);
-}
-
-/* The fallback choice is fixed before OPEN or any read/write.
- * Legacy operations remain scalar here: their first-error vector contract does
- * not promise independent outcomes. Do not synthesize extended results. */
-static void legacy(struct operations *ops, struct vfsi_fs *fs, const char *path)
-{
-    int fd = ops->open(fs, path, O_CREAT | O_EXCL | O_RDWR, 0600);
-    assert(fd >= 0);
-    struct vfsi_pwrite_op write = {fd, "abc", 3, 0, 0};
-    struct vfsi_result outcome;
-    accepted(ops->pwritev(fs, &write, 1, &outcome), 1);
-    assert(outcome.category == VFSI_ERROR_NONE);
-    assert(write.wrote == 3);
-    char buffer[8] = {0};
-    struct vfsi_pread_op read = {fd, buffer, sizeof(buffer), 0, 0};
-    accepted(ops->preadv(fs, &read, 1, &outcome), 1);
-    assert(outcome.category == VFSI_ERROR_NONE);
-    assert(read.got == 3 && memcmp(buffer, "abc", 3) == 0);
-    assert(ops->close(fs, fd) == 0);
-    assert(ops->close(fs, fd) == EBADF);
-    assert(ops->remove(fs, path) == 0);
 }
 
 static void posix(const char *root, const char *name)
@@ -279,7 +245,7 @@ static void fault(vfsi_dynamic_api *api, struct operations *ops,
 int main(int argc, char **argv)
 {
     if (argc < 4 || argc > 5) {
-        fprintf(stderr, "usage: %s LIB local|legacy|posix ROOT\n"
+        fprintf(stderr, "usage: %s LIB local|posix ROOT\n"
                         "       %s LIB nfs HOST MINOR\n", argv[0], argv[0]);
         return 2;
     }
@@ -302,12 +268,10 @@ int main(int argc, char **argv)
         return 1;
     }
     vfsi_dynamic_api api;
-    assert(vfsi_dynamic_load(&api, handle) == 0);
-    /* Decide once. An error after this point MUST NOT trigger fallback. */
-    int available = api.preadv_ex != NULL && api.pwritev_ex != NULL;
-    int old = strcmp(argv[2], "legacy") == 0;
+    int available = vfsi_dynamic_load(&api, handle) == 0 &&
+                    api.preadv_ex && api.pwritev_ex;
     int native = strcmp(argv[2], "posix") == 0;
-    assert(available == !(old || native));
+    assert(available == !native);
     char path[128];
     assert(snprintf(path, sizeof(path), "/vfsi-outcomes-%ld", (long)getpid()) < (int)sizeof(path));
     if (native) {
@@ -315,12 +279,12 @@ int main(int argc, char **argv)
     } else {
         struct operations ops;
         RESOLVE(dummy_open); RESOLVE(nfs_open_minor); RESOLVE(open);
-        RESOLVE(close); RESOLVE(remove); RESOLVE(preadv); RESOLVE(pwritev);
+        RESOLVE(close); RESOLVE(remove);
         struct vfsi_fs *fs = NULL;
         if (nfs) {
             assert(ops.nfs_open_minor(argv[3], minor, &fs) == 0);
         } else {
-            assert(argc == 4 && (old || strcmp(argv[2], "local") == 0));
+            assert(argc == 4 && strcmp(argv[2], "local") == 0);
             assert(ops.dummy_open(argv[3], &fs) == 0);
         }
         assert(fs);
@@ -329,8 +293,7 @@ int main(int argc, char **argv)
             assert(nfs && available);
             fault(&api, &ops, fs, path, mode, minor);
         } else {
-            if (available) extended(&api, &ops, fs, path);
-            else legacy(&ops, fs, path);
+            extended(&api, &ops, fs, path);
             api.free(fs);
         }
     }

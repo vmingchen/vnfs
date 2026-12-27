@@ -26,7 +26,7 @@
 /**
  * ABI version implemented by this library.
  */
-#define VFSI_ABI_VERSION 3
+#define VFSI_ABI_VERSION 4
 
 /**
  * No error occurred.
@@ -69,7 +69,7 @@
 #define VFSI_RESULT_MESSAGE_SIZE 160
 
 /**
- * ABI-v3 file type values for vfsi_attrs.ftype.
+ * ABI-v4 file type values for vfsi_attrs.ftype.
  */
 #define VFSI_FTYPE_REGULAR 1
 
@@ -165,8 +165,6 @@
 
 #define VFSI_IO_UNKNOWN 3
 
-#define VFSI_READ_PATHS_EACH_VERSION 1
-
 /**
  * Values of vfsi_listing_result.completion.
  */
@@ -177,16 +175,6 @@
 #define VFSI_LISTING_STOPPED 2
 
 /**
- * Version of the additive listing callback with scoped object identity.
- */
-#define VFSI_LISTDIR_IDS_VERSION 1
-
-/**
- * Version of the additive validated Linux NFS mount discovery callback.
- */
-#define VFSI_MOUNT_INFO_VERSION 1
-
-/**
  * Layout version of vfsi_object_id (independent of the library ABI version).
  */
 #define VFSI_OBJECT_ID_VERSION 1
@@ -195,16 +183,6 @@
  * Query the final path component itself rather than following a symlink.
  */
 #define VFSI_OBJECT_ID_NOFOLLOW 1
-
-/**
- * Additive directory-cohort/cursor API; the C ABI remains version three.
- */
-#define VFSI_DIRECTORY_CURSORS_VERSION 1
-
-/**
- * Retained cursor listings with scoped identities from the same observation.
- */
-#define VFSI_DIRECTORY_CURSOR_IDS_VERSION 1
 
 /**
  * Maximum number of directory operands in one retained-cursor cohort.
@@ -223,7 +201,7 @@ typedef struct vfsi_dir_cursor vfsi_dir_cursor;
 typedef struct vfsi_fs vfsi_fs;
 
 /**
- * Uniform ABI-v3 result for scalar and vector operations.
+ * Uniform ABI-v4 result for scalar and vector operations.
  *
  * `index` is the function's count on success, the failing operation index on
  * an attributable error, or `VFSI_INDEX_UNKNOWN`. When the function takes an
@@ -267,7 +245,7 @@ typedef struct vfsi_object_id {
  */
 typedef struct vfsi_attrs {
   /**
-   * Fixed ABI-v3 layout size; do not extend this structure within ABI v3.
+   * Fixed ABI-v4 layout size; do not extend this structure within ABI v4.
    */
   uint32_t struct_size;
   /**
@@ -293,7 +271,7 @@ typedef struct vfsi_attrs {
 /**
  * Exactly one target: path != NULL and fd == -1, or path == NULL and fd >= 0.
  * flags is zero or VFSI_OBJECT_ID_NOFOLLOW (paths only). out points to an
- * initialized version/size header. attrs is optional output-only ABI-v3 storage;
+ * initialized version/size header. attrs is optional output-only ABI-v4 storage;
  * when non-NULL, attributes and identity come from the same GETATTR response.
  * Output pointers must be distinct, exclusive and disjoint from all inputs.
  */
@@ -433,8 +411,6 @@ typedef bool (*vfsi_read_stream_cb)(const char *path,
                                     bool eof,
                                     void *userdata);
 
-typedef bool (*vfsi_read_paths_cb)(const char *path, const uint8_t *data, size_t len, void *userdata);
-
 typedef void (*vfsi_indexed_read_paths_cb)(size_t index,
                                            const uint8_t *data,
                                            size_t len,
@@ -480,7 +456,7 @@ extern "C" {
 
 /**
  * Query path or retained-descriptor identities in backend vector batches.
- * Returns ABI-v3 results; output IDs are usable only for successful items.
+ * Returns ABI-v4 results; output IDs are usable only for successful items.
  * Preflight validates every target/header before any backend request. Valid
  * output payloads are cleared before dispatch, including on backend failure.
  * Missing identity components report Unsupported, never fabricated zeros.
@@ -566,8 +542,7 @@ int vfsi_listdirs_from_cursors(struct vfsi_fs *fs,
 /**
  * Retained cursor listings with attributes and scoped identity from the same
  * READDIR observation. No extra GETATTR pass is performed. Unsupported
- * identities fail before callbacks. ABI-v3 attributes and existing symbols
- * remain unchanged; dynamically resolve this optional symbol before use.
+ * identities fail before callbacks.
  *
  * # Safety
  * The vfsi_listdirs_from_cursors contract applies, including unconditional
@@ -656,17 +631,6 @@ int vfsi_nfs_open(const char *host, struct vfsi_fs **out);
  * pointer contract for their documented lengths and the full call duration.
  */
 int vfsi_nfs_open_minor(const char *host, uint32_t minorversion, struct vfsi_fs **out);
-
-/**
- * Connect to an NFSv4.1/4.2 server and treat `mountpoint` (a local kernel mount
- * path) as the vfsi root. Callers can then pass ordinary kernel paths.
- * The mountpoint must be absolute and contain no `..` components.
- *
- * # Safety
- * All pointers, buffers and callbacks must satisfy the module-level C
- * pointer contract for their documented lengths and the full call duration.
- */
-int vfsi_nfs_open_mount(const char *host, const char *mountpoint, struct vfsi_fs **out);
 
 /**
  * Discover a Linux NFS mount and inherit its version, port and security.
@@ -779,7 +743,7 @@ int vfsi_listdirs(struct vfsi_fs *fs,
 
 /**
  * Bounded listings with attributes and scoped identity from the same READDIR
- * observation. ABI-v3 vfsi_attrs is unchanged. Unsupported identity fails
+ * observation. Unsupported identity fails
  * before any delivery; budgets, cancellation and lock behavior match listdirs.
  * No additional per-entry GETATTR pass is performed.
  *
@@ -870,9 +834,8 @@ int vfsi_open(struct vfsi_fs *fs, const char *path, int flags, uint32_t mode);
 int vfsi_close(struct vfsi_fs *fs, int fd);
 
 /**
- * Open `count` files in one backend vector call. ABI-v2 functions remain
- * available; this and the other `*v` entry points use the uniform ABI-v3
- * overall and per-element result contract.
+ * Open `count` files in one backend vector call. Inspect the overall
+ * result and each per-file result before using returned descriptors.
  *
  * # Safety
  * All pointers, buffers and callbacks must satisfy the module-level C
@@ -1016,35 +979,6 @@ struct vfsi_result vfsi_read_streamv(struct vfsi_fs *fs,
                                      void *userdata);
 
 /**
- * Read the full contents of several files in one vectorized batch, calling
- * `cb` for each file after its data has been fetched.
- *
- * # Safety
- * All pointers, buffers and callbacks must satisfy the module-level C
- * pointer contract for their documented lengths and the full call duration.
- */
-int vfsi_read_paths(struct vfsi_fs *fs,
-                    const char *const *paths,
-                    size_t count,
-                    vfsi_read_paths_cb cb,
-                    void *userdata);
-
-/**
- * Whole-file vector with an explicit aggregate payload budget. Oversized
- * results are an error, never successful truncation. Zero is a zero budget.
- *
- * # Safety
- * All pointers, buffers and callbacks must satisfy the module-level C
- * pointer contract for their documented lengths and the full call duration.
- */
-int vfsi_read_paths_with_limit(struct vfsi_fs *fs,
-                               const char *const *paths,
-                               size_t count,
-                               size_t max_bytes,
-                               vfsi_read_paths_cb cb,
-                               void *userdata);
-
-/**
  * Read whole files with one status per input and a callback for each success.
  * Indices preserve duplicates. Data is borrowed only during the callback.
  * A successful batch status means inspect all item results, including failures.
@@ -1070,7 +1004,7 @@ struct vfsi_result vfsi_read_paths_each(struct vfsi_fs *fs,
  * the batch before dispatch. got includes confirmed failed prefixes;
  * progress never grants replay permission. Never fall back after dispatch.
  * # Safety
- * Same pointer, lifetime and non-aliasing contract as the legacy vector API,
+ * Same pointer, lifetime and non-aliasing contract as the basic vector API,
  * with count writable vfsi_io_result outputs. Read buffers may be uninitialized.
  */
 struct vfsi_result vfsi_preadv_ex(struct vfsi_fs *fs,
@@ -1084,7 +1018,7 @@ struct vfsi_result vfsi_preadv_ex(struct vfsi_fs *fs,
  * the batch before dispatch. wrote includes confirmed failed prefixes;
  * progress never grants replay permission. Never fall back after dispatch.
  * # Safety
- * Same pointer, lifetime and non-aliasing contract as the legacy vector API,
+ * Same pointer, lifetime and non-aliasing contract as the basic vector API,
  * with count writable vfsi_io_result outputs. Each nonempty write payload
  * must contain initialized bytes for the full call.
  */

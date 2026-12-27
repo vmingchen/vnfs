@@ -7,7 +7,6 @@ python3 -m unittest discover -s ci -p test_nfs_outcome_fixture.py
 include="$repo/bindings/c/include"
 consumer_source="$repo/bindings/c/tests/io-outcomes.c"
 library=''
-legacy_library=${VFSI_OUTCOMES_LEGACY_LIBRARY:-}
 server=''
 minor=''
 output=''
@@ -17,7 +16,6 @@ while (($#)); do
     --include) include=$2 ;;
     --consumer-source) consumer_source=$2 ;;
     --library) library=$2 ;;
-    --legacy-library) legacy_library=$2 ;;
     --server) server=$2 ;;
     --minor) minor=$2 ;;
     --output) output=$2 ;;
@@ -35,24 +33,14 @@ if [[ -z "$library" ]]; then
   include="$work/current/include"
   library="$work/current/lib/libvfsi_c.so"
 fi
-# Exercise a real published ABI-v3 library, not a shim hiding new symbols.
-# Separate install prefixes prevent the old build overwriting the new library.
-if [[ -z "$legacy_library" ]]; then
-  curl --proto '=https' --tlsv1.2 --retry 3 -fsSL \
-    https://static.crates.io/crates/vfsi-c/vfsi-c-0.3.11.crate -o "$work/old.crate"
-  printf '%s  %s\n' 5f4a4af41f88b3f2ade313b38825c9120ae3ed2a8ded6180a058ecd6f556871b "$work/old.crate" | sha256sum -c -
-  tar -xzf "$work/old.crate" -C "$work"
-  python3 bindings/c/build-sdk.py --registry-only --profile dev \
-    --manifest-path "$work/vfsi-c-0.3.11/Cargo.toml" \
-    --target-dir "${CARGO_TARGET_DIR:-$repo/target}/outcome-legacy" --prefix "$work/legacy"
-  legacy_library="$work/legacy/lib/libvfsi_c.so"
-fi
+# A mismatched library must be rejected before opening a filesystem.
+printf '%s\n' '#include <stdint.h>' 'uint32_t vfsi_abi_version(void) { return 3; }' |
+  cc -x c -shared -fPIC - -o "$work/mismatch.so"
 cc -std=c11 -D_XOPEN_SOURCE=700 -Wall -Wextra -Werror -I "$include" \
   "$consumer_source" -ldl -o "$work/consumer"
 mkdir "$work/files"
 "$work/consumer" "$library" local "$work/files"
-"$work/consumer" "$legacy_library" legacy "$work/files"
-"$work/consumer" "$legacy_library" posix "$work/files"
+"$work/consumer" "$work/mismatch.so" posix "$work/files"
 "$work/consumer" "$work/no-such-library.so" posix "$work/files"
 if [[ -n "$server" ]]; then
   "$work/consumer" "$library" nfs "$server" "$minor"

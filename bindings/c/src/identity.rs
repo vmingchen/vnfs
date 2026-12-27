@@ -1,4 +1,4 @@
-//! Additive versioned object identity; ABI-v3 attributes remain frozen.
+//! Additive versioned object identity; ABI-v4 attributes remain frozen.
 use super::*;
 use std::collections::HashMap;
 use std::sync::{atomic::AtomicU64, OnceLock};
@@ -56,7 +56,7 @@ impl vfsi_object_id {
 
 /// Exactly one target: path != NULL and fd == -1, or path == NULL and fd >= 0.
 /// flags is zero or VFSI_OBJECT_ID_NOFOLLOW (paths only). out points to an
-/// initialized version/size header. attrs is optional output-only ABI-v3 storage;
+/// initialized version/size header. attrs is optional output-only ABI-v4 storage;
 /// when non-NULL, attributes and identity come from the same GETATTR response.
 /// Output pointers must be distinct, exclusive and disjoint from all inputs.
 #[repr(C)]
@@ -111,7 +111,7 @@ unsafe fn validate_output(out: *mut vfsi_object_id) -> bool {
 }
 
 /// Query path or retained-descriptor identities in backend vector batches.
-/// Returns ABI-v3 results; output IDs are usable only for successful items.
+/// Returns ABI-v4 results; output IDs are usable only for successful items.
 /// Preflight validates every target/header before any backend request. Valid
 /// output payloads are cleared before dispatch, including on backend failure.
 /// Missing identity components report Unsupported, never fabricated zeros.

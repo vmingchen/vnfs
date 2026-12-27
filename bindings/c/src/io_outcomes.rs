@@ -1,4 +1,4 @@
-//! Optional independent I/O outcomes; legacy ABI v3 entry points are unchanged.
+//! Independent I/O outcomes with confirmed byte counts.
 use super::*;
 use vfsi_sync::{FailureState, IoProgress, OpError};
 
@@ -75,7 +75,7 @@ fn dispatch_io<T>(
 /// the batch before dispatch. got includes confirmed failed prefixes;
 /// progress never grants replay permission. Never fall back after dispatch.
 /// # Safety
-/// Same pointer, lifetime and non-aliasing contract as the legacy vector API,
+/// Same pointer, lifetime and non-aliasing contract as the basic vector API,
 /// with count writable vfsi_io_result outputs. Read buffers may be uninitialized.
 #[no_mangle]
 pub unsafe extern "C" fn vfsi_preadv_ex(
@@ -214,7 +214,7 @@ pub unsafe extern "C" fn vfsi_preadv_ex(
 /// the batch before dispatch. wrote includes confirmed failed prefixes;
 /// progress never grants replay permission. Never fall back after dispatch.
 /// # Safety
-/// Same pointer, lifetime and non-aliasing contract as the legacy vector API,
+/// Same pointer, lifetime and non-aliasing contract as the basic vector API,
 /// with count writable vfsi_io_result outputs. Each nonempty write payload
 /// must contain initialized bytes for the full call.
 #[no_mangle]

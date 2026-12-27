@@ -44,7 +44,7 @@ jobs:
           print('ports=' + json.dumps([c['id'] for c in registry['component']
                                       if c['kind'] == 'application-port']))
           PY
-  abi-v3:
+  abi-v4:
     needs: registry
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -56,7 +56,7 @@ jobs:
           key: ports-abi
       - name: Install native dependencies
         run: ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
-      - name: ABI v3 old-client and optional-symbol contracts
+      - name: ABI v4 layout-client and optional-symbol contracts
         run: |
           cargo build -p vfsi-c
           ci/ports/check-c-abi.sh target/debug/libvfsi_c.so

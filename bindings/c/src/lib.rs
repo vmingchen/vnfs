@@ -32,7 +32,7 @@ use vfsi_sync::{
 };
 
 /// ABI version implemented by this library.
-pub const VFSI_ABI_VERSION: u32 = 3;
+pub const VFSI_ABI_VERSION: u32 = 4;
 /// No error occurred.
 pub const VFSI_ERROR_NONE: u32 = 0;
 /// A filesystem/backend status was returned.
@@ -50,7 +50,7 @@ pub const VFSI_ERROR_INDETERMINATE: u32 = 6;
 /// Fixed capacity of [`vfsi_result::message`], including its trailing NUL.
 pub const VFSI_RESULT_MESSAGE_SIZE: usize = 160;
 const C_INDEX_UNKNOWN: usize = usize::MAX;
-/// ABI-v3 file type values for vfsi_attrs.ftype.
+/// ABI-v4 file type values for vfsi_attrs.ftype.
 pub const VFSI_FTYPE_REGULAR: u32 = 1;
 pub const VFSI_FTYPE_DIRECTORY: u32 = 2;
 pub const VFSI_FTYPE_BLOCK: u32 = 3;
@@ -131,8 +131,8 @@ mod listing;
 pub use filesystem::{
     vfsi_abi_version, vfsi_capabilities, vfsi_dummy_open, vfsi_dummy_open_mount, vfsi_free,
     vfsi_nfs_from_mount, vfsi_nfs_minorversion, vfsi_nfs_mount_info, vfsi_nfs_open,
-    vfsi_nfs_open_minor, vfsi_nfs_open_mount, vfsi_nfs_open_mount_export, vfsi_smb_dialect,
-    vfsi_smb_open, vfsi_smb_open_mount,
+    vfsi_nfs_open_minor, vfsi_nfs_open_mount_export, vfsi_smb_dialect, vfsi_smb_open,
+    vfsi_smb_open_mount,
 };
 mod handles;
 pub use handles::{vfsi_close, vfsi_closev, vfsi_open, vfsi_openv};
@@ -143,8 +143,7 @@ pub use cache::vfsi_nfs_enable_read_cache;
 mod io;
 mod io_outcomes;
 pub use io::{
-    vfsi_pread, vfsi_preadv, vfsi_pwrite, vfsi_pwritev, vfsi_read_paths, vfsi_read_paths_each,
-    vfsi_read_paths_with_limit, vfsi_read_streamv,
+    vfsi_pread, vfsi_preadv, vfsi_pwrite, vfsi_pwritev, vfsi_read_paths_each, vfsi_read_streamv,
 };
 pub use io_outcomes::{vfsi_preadv_ex, vfsi_pwritev_ex};
 mod namespace;
@@ -193,7 +192,7 @@ impl From<FileOperand> for CFile {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct vfsi_attrs {
-    /// Fixed ABI-v3 layout size; do not extend this structure within ABI v3.
+    /// Fixed ABI-v4 layout size; do not extend this structure within ABI v4.
     pub struct_size: u32,
     /// ABI version used to populate this structure.
     pub abi_version: u32,
@@ -213,7 +212,7 @@ pub struct vfsi_attrs {
     pub ctime_nsec: u32,
 }
 
-/// Uniform ABI-v3 result for scalar and vector operations.
+/// Uniform ABI-v4 result for scalar and vector operations.
 ///
 /// `index` is the function's count on success, the failing operation index on
 /// an attributable error, or `VFSI_INDEX_UNKNOWN`. When the function takes an
@@ -553,6 +552,8 @@ fn unit_results(
                 let valid_progress = match error.progress() {
                     None => true,
                     Some(vfsi_sync::IoProgress::Write { .. }) => operation == "copy",
+                    // Whole-file reads discard partial data but preserve the underlying error.
+                    Some(vfsi_sync::IoProgress::Read(_)) => operation == "read_paths_each",
                     Some(_) => false,
                 };
                 let error = if !valid_progress {
@@ -635,18 +636,8 @@ pub type vfsi_listdirv_cb = Option<
     ) -> bool,
 >;
 
-pub const VFSI_READ_PATHS_EACH_VERSION: u32 = 1;
 pub type vfsi_indexed_read_paths_cb =
     Option<unsafe extern "C" fn(index: usize, data: *const u8, len: usize, userdata: *mut c_void)>;
-
-pub type vfsi_read_paths_cb = Option<
-    unsafe extern "C" fn(
-        path: *const c_char,
-        data: *const u8,
-        len: usize,
-        userdata: *mut c_void,
-    ) -> bool,
->;
 
 /// Aggregate limits for complete shallow vector listings. Zero is a zero
 /// budget; SIZE_MAX explicitly opts out. MODE is always requested.
@@ -679,8 +670,6 @@ pub type vfsi_indexed_listdir_cb = Option<
     ) -> bool,
 >;
 
-/// Version of the additive listing callback with scoped object identity.
-pub const VFSI_LISTDIR_IDS_VERSION: u32 = 1;
 pub type vfsi_indexed_listdir_ids_cb = Option<
     unsafe extern "C" fn(
         usize,
@@ -809,8 +798,6 @@ fn file_vpath_for(fs: &vfsi_fs, path: &Path) -> IoResult<PathBuf> {
     Ok(mapped)
 }
 
-/// Version of the additive validated Linux NFS mount discovery callback.
-pub const VFSI_MOUNT_INFO_VERSION: u32 = 1;
 /// Borrowed server endpoint, export root and local mount point, respectively.
 pub type vfsi_nfs_mount_cb =
     Option<unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *mut c_void)>;

@@ -29,7 +29,7 @@ def verify(repository, commit):
                 "gh", "run", "view", str(latest["databaseId"]), "--repo", repository,
                 "--json", "jobs",
             ], text=True, timeout=60))["jobs"]
-            required = ("registry", "abi-v3",
+            required = ("registry", "abi-v4",
                         *(f"ports ({port})" for port in ("git", "rsync", "coreutils", "findutils")))
             for name in required:
                 matches = [job for job in jobs if job["name"] == name]

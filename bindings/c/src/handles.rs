@@ -142,9 +142,8 @@ pub unsafe extern "C" fn vfsi_close(fs: *mut vfsi_fs, fd: c_int) -> c_int {
     })
 }
 
-/// Open `count` files in one backend vector call. ABI-v2 functions remain
-/// available; this and the other `*v` entry points use the uniform ABI-v3
-/// overall and per-element result contract.
+/// Open `count` files in one backend vector call. Inspect the overall
+/// result and each per-file result before using returned descriptors.
 ///
 /// # Safety
 /// All pointers, buffers and callbacks must satisfy the module-level C

@@ -2735,14 +2735,8 @@ fn bounded_c_adapters_prune_before_io_and_preserve_error_limits() {
         *(data as *mut usize) += 1;
         true
     }
-    unsafe extern "C" fn read(
-        _path: *const c_char,
-        _data: *const u8,
-        _len: usize,
-        data: *mut c_void,
-    ) -> bool {
+    unsafe extern "C" fn read(_path: usize, _data: *const u8, _len: usize, data: *mut c_void) {
         *(data as *mut usize) += 1;
-        true
     }
     let (root, path) = temp_root();
     std::fs::create_dir(root.path().join("blocked")).unwrap();
@@ -2786,17 +2780,22 @@ fn bounded_c_adapters_prune_before_io_and_preserve_error_limits() {
             libc::EFBIG
         );
         let file = CString::new(root.path().join("a").as_os_str().as_bytes()).unwrap();
+        let mut item = vfsi_result::panic();
         assert_eq!(
-            vfsi_read_paths_with_limit(
+            vfsi_read_paths_each(
                 fs,
                 &file.as_ptr(),
                 1,
                 1,
+                usize::MAX,
                 Some(read),
-                (&mut calls as *mut usize).cast()
-            ),
-            libc::EFBIG
+                (&mut calls as *mut usize).cast(),
+                &mut item
+            )
+            .category,
+            VFSI_ERROR_NONE
         );
+        assert_eq!(item.err_no, libc::EFBIG as u32);
         assert_eq!(calls, 0);
         vfsi_free(fs);
         assert_eq!(
@@ -2880,7 +2879,7 @@ fn file_review_setattrv_rejects_masks_without_value_fields_before_mutating_any_f
 }
 
 #[test]
-fn file_review_setattrv_accepts_all_value_fields_in_abi_v3() {
+fn file_review_setattrv_accepts_all_value_fields_in_abi_v4() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let (root, root_path) = temp_root();
     let file = root.path().join("file");
@@ -3619,37 +3618,34 @@ fn read_paths_batches_full_file_contents() {
 
     #[derive(Default)]
     struct Seen {
-        rows: Vec<(Vec<u8>, Vec<u8>)>,
+        rows: Vec<(usize, Vec<u8>)>,
     }
-    unsafe extern "C" fn cb(
-        path: *const c_char,
-        data: *const u8,
-        len: usize,
-        user: *mut c_void,
-    ) -> bool {
+    unsafe extern "C" fn cb(path: usize, data: *const u8, len: usize, user: *mut c_void) {
         let seen = &mut *(user as *mut Seen);
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-        seen.rows
-            .push((CStr::from_ptr(path).to_bytes().to_vec(), bytes.to_vec()));
-        true
+        seen.rows.push((path, bytes.to_vec()));
     }
 
     let paths = [path_a.as_ptr(), path_b.as_ptr()];
     let mut seen = Seen::default();
     assert_eq!(
         unsafe {
-            vfsi_read_paths(
+            vfsi_read_paths_each(
                 fs,
                 paths.as_ptr(),
                 paths.len(),
+                usize::MAX,
+                usize::MAX,
                 Some(cb),
                 &mut seen as *mut _ as *mut c_void,
+                [vfsi_result::panic(); 2].as_mut_ptr(),
             )
+            .category
         },
-        0
+        VFSI_ERROR_NONE
     );
-    assert_eq!(seen.rows[0].0, path_a.as_bytes());
-    assert_eq!(seen.rows[1].0, path_b.as_bytes());
+    assert_eq!(seen.rows[0].0, 0);
+    assert_eq!(seen.rows[1].0, 1);
     assert_eq!(seen.rows[0].1, b"first");
     assert_eq!(seen.rows[1].1, b"second-longer");
 
@@ -3695,7 +3691,7 @@ fn openv_backend_failure_marks_submitted_items_indeterminate() {
 }
 
 #[test]
-fn abi_v3_vector_io_and_bounded_streaming() {
+fn abi_v4_vector_io_and_bounded_streaming() {
     let (_root, root) = temp_root();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
     assert_eq!(unsafe { vfsi_dummy_open(root.as_ptr(), &mut fs) }, 0);
@@ -3998,7 +3994,7 @@ fn close_missing_reply_keeps_known_success_and_indeterminate_category() {
 }
 
 #[test]
-fn abi_v3_mkdir_reports_independent_successes_after_a_collision() {
+fn abi_v4_mkdir_reports_independent_successes_after_a_collision() {
     let (root_path, root) = temp_root();
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
     assert_eq!(unsafe { vfsi_dummy_open(root.as_ptr(), &mut fs) }, 0);
@@ -4068,7 +4064,7 @@ fn unit_namespace_rejections_preserve_categories_without_input_attribution() {
 }
 
 #[test]
-fn setattrv_reports_later_successes_without_changing_abi_v3_layouts() {
+fn setattrv_reports_later_successes_without_changing_abi_v4_layouts() {
     let (root, root_path) = temp_root();
     for name in ["first", "last"] {
         std::fs::write(root.path().join(name), b"original").unwrap();
@@ -4109,7 +4105,7 @@ fn setattrv_reports_later_successes_without_changing_abi_v3_layouts() {
 }
 
 #[test]
-fn renamev_reports_nonprefix_successes_and_retains_abi_v3() {
+fn renamev_reports_nonprefix_successes_and_retains_abi_v4() {
     let (root, root_path) = temp_root();
     std::fs::write(root.path().join("first"), b"first").unwrap();
     std::fs::write(root.path().join("last"), b"last").unwrap();
@@ -4141,7 +4137,7 @@ fn renamev_reports_nonprefix_successes_and_retains_abi_v3() {
 }
 
 #[test]
-fn copyv_reports_nonprefix_successes_without_changing_abi_v3() {
+fn copyv_reports_nonprefix_successes_without_changing_abi_v4() {
     let (root, root_path) = temp_root();
     for (name, bytes) in [
         ("first", b"first".as_slice()),
@@ -4182,7 +4178,7 @@ fn copyv_reports_nonprefix_successes_without_changing_abi_v3() {
 }
 
 #[test]
-fn removev_exports_nonprefix_successes_with_abi_v3_item_results() {
+fn removev_exports_nonprefix_successes_with_abi_v4_item_results() {
     let (root, root_path) = temp_root();
     std::fs::write(root.path().join("first"), b"first").unwrap();
     std::fs::write(root.path().join("last"), b"last").unwrap();
@@ -4321,15 +4317,9 @@ fn independent_io_fixture(malformed_reply: MalformedReply) -> *mut vfsi_fs {
 
 #[test]
 fn read_paths_checks_the_complete_batch_before_any_callback() {
-    unsafe extern "C" fn count(
-        _: *const c_char,
-        _: *const u8,
-        _: usize,
-        user: *mut c_void,
-    ) -> bool {
+    unsafe extern "C" fn count(_: usize, _: *const u8, _: usize, user: *mut c_void) {
         // SAFETY: this callback receives the exclusive counter below.
         unsafe { *user.cast::<usize>() += 1 };
-        true
     }
     let fs = independent_io_fixture(MalformedReply::ReadIgnoreBudget);
     for (path, budget, expected_calls) in [(c"/data", 1, 0), (c"/data", 2, 2), (c"/empty", 0, 2)] {
@@ -4337,16 +4327,18 @@ fn read_paths_checks_the_complete_batch_before_any_callback() {
         let mut calls = 0usize;
         // SAFETY: the fixture, path array and counter remain live throughout the call.
         let result = unsafe {
-            vfsi_read_paths_with_limit(
+            vfsi_read_paths_each(
                 fs,
                 paths.as_ptr(),
                 paths.len(),
                 budget,
+                usize::MAX,
                 Some(count),
                 (&mut calls as *mut usize).cast(),
+                [vfsi_result::panic(); 2].as_mut_ptr(),
             )
         };
-        assert_eq!(result == 0, expected_calls != 0);
+        assert_eq!(result.category == VFSI_ERROR_NONE, expected_calls != 0);
         assert_eq!(calls, expected_calls);
     }
     // SAFETY: all calls have completed and the fixture is no longer used.

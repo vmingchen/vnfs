@@ -1,10 +1,9 @@
 # I/O outcome conformance
 
-The production ABI remains v3. No test hooks or new library entry points are
-added. The standalone C consumer in bindings/c/tests/io-outcomes.c links only
-libdl and uses the packaged vfsi_dynamic.h. It resolves both optional I/O
-functions before choosing a path. A missing function selects legacy I/O or
-POSIX before dispatch. Errors from an extended call never trigger fallback.
+The standalone ABI v4 consumer links only libdl and uses the packaged
+`vfsi_dynamic.h`. It selects POSIX before dispatch if the library is absent,
+incompatible or missing either extended I/O operation. An I/O error never
+triggers replay.
 
 ## Shared real-server scenarios
 
@@ -69,8 +68,7 @@ the engine-specific lifetime assertions stay at the kernel boundary.
 ## Required gates and reproduction
 
 The public CI package-archive gate compiles the consumer against the packaged
-header and loader. It requires fallback using the checksum-pinned published
-vfsi-c 0.3.11 library, plus missing-library POSIX fallback. Live CI requires C,
+header and loader. It checks POSIX fallback with missing and mismatched libraries. Live CI requires C,
 Rust and Python rows for both minors. The real-ring job requires all three
 kernel rows, rejecting zero selected tests or ignored coverage.
 
@@ -91,8 +89,6 @@ python3 -m unittest discover -s ci -p test_nfs_outcome_fixture.py
 Repeat Rust/Python commands with --minor 2. --output NEW.json records actual
 outcomes, wire requests, and consumer/library/fixture hashes without overwriting
 prior evidence. The C wrapper accepts the same output argument for live rows.
-Set --legacy-library to an already verified older SDK to reuse that binary;
-otherwise the wrapper downloads, verifies and builds published 0.3.11.
 
 ## nfs4fs public API
 

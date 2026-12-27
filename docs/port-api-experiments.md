@@ -102,10 +102,8 @@ to callback selection or fixing queue capacity in the SDK.
 Across rounds 1–7, the upstream-relative production source diffs shrank
 by 86 net lines in coreutils and 97 in findutils. Git grew by 69 and rsync
 by 13. These counts cover Rust and C source and headers, excluding separate
-test, support and contrib trees. Inline Rust tests are included. The C ports
-retain compatibility with the older headers and runtime. Git gains
-independent per-file outcomes and direct indexing while supporting the
-previous path-based callback. Temporary Rust dependency paths must be
+test, support and contrib trees. Inline Rust tests are included. These measurements predate ABI v4. The measured C ports still supported
+older headers and libraries alongside indexed reads. Temporary Rust dependency paths must be
 replaced when the crates are published.
 
 ## Final comparison

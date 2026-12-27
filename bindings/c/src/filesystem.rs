@@ -192,24 +192,6 @@ pub unsafe extern "C" fn vfsi_nfs_open_minor(
     })
 }
 
-/// Connect to an NFSv4.1/4.2 server and treat `mountpoint` (a local kernel mount
-/// path) as the vfsi root. Callers can then pass ordinary kernel paths.
-/// The mountpoint must be absolute and contain no `..` components.
-///
-/// # Safety
-/// All pointers, buffers and callbacks must satisfy the module-level C
-/// pointer contract for their documented lengths and the full call duration.
-#[no_mangle]
-pub unsafe extern "C" fn vfsi_nfs_open_mount(
-    host: *const c_char,
-    mountpoint: *const c_char,
-    out: *mut *mut vfsi_fs,
-) -> c_int {
-    // SAFETY: forward the caller's pointers and a static export root to
-    // the panic-guarded constructor under the same contract.
-    unsafe { vfsi_nfs_open_mount_export(host, c"/".as_ptr(), mountpoint, out) }
-}
-
 /// Discover a Linux NFS mount and inherit its version, port and security.
 /// `path` must be an absolute directory. Ordinary paths beneath it are mapped
 /// to the corresponding remote directory. No AUTH_SYS downgrade or kernel

@@ -1,6 +1,6 @@
 /* MIT OR Apache-2.0. Native POSIX projection helpers; not part of the C ABI.
  * Only fields requested in the supplying SDK operation are meaningful.
- * Missing fields cannot be inferred from ABI-v3 zero values; validate required
+ * Missing fields cannot be inferred from ABI-v4 zero values; validate required
  * fields in that operation before using this projection.
  * Strict C builds must expose POSIX.1-2008 stat fields. Define
  * _POSIX_C_SOURCE=200809L before any system header, or use a native extension

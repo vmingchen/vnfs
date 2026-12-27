@@ -349,7 +349,7 @@ fn namespace_collisions_zero_numbers_and_vector_batching_are_not_fabricated() {
     assert!(ids.iter().all(|id| *id == a));
     assert!(results.iter().all(|item| item.category == 0));
     assert_eq!(stat.fileid, a.fileid);
-    assert_eq!(stat.abi_version, 3);
+    assert_eq!(stat.abi_version, VFSI_ABI_VERSION);
     unsafe {
         vfsi_free(first);
         vfsi_free(alias);
@@ -566,8 +566,8 @@ fn missing_or_malformed_identity_and_transport_failures_clear_outputs_without_re
 }
 
 #[test]
-fn abi_v3_attributes_and_future_output_tail_are_preserved() {
-    assert_eq!(VFSI_ABI_VERSION, 3);
+fn abi_v4_attributes_and_future_output_tail_are_preserved() {
+    assert_eq!(VFSI_ABI_VERSION, 4);
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<vfsi_attrs>(), 104);

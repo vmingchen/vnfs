@@ -141,15 +141,11 @@ as_user() {
 class OutcomeConformanceTests(unittest.TestCase):
     root = Path(__file__).resolve().parents[1]
 
-    def test_packaged_consumer_and_real_legacy_fallback_are_required(self):
+    def test_packaged_consumer_and_native_fallback_are_required(self):
         workflow = (self.root / ".github/workflows/ci.yml").read_text()
         self.assertIn('--include "$archive/include" --consumer-source "$archive/tests/io-outcomes.c"', workflow)
         runner = (self.root / "ci/test-c-outcomes.sh").read_text()
-        self.assertIn("https://static.crates.io/crates/vfsi-c/vfsi-c-0.3.11.crate", runner)
-        self.assertIn("sha256sum -c -", runner)
-        self.assertIn("--registry-only", runner)
-        self.assertIn('"$legacy_library" legacy "$work/files"', runner)
-        self.assertIn('"$legacy_library" posix "$work/files"', runner)
+        self.assertIn('"$work/mismatch.so" posix "$work/files"', runner)
         self.assertIn('"$work/no-such-library.so" posix "$work/files"', runner)
 
     def test_both_live_versions_require_all_three_adapters_and_kernel_rows(self):
@@ -1994,7 +1990,7 @@ class PromotionGateTests(unittest.TestCase):
 
     def jobs(self):
         return [dict(name=name, status="completed", conclusion="success")
-                for name in ("registry", "abi-v3", "ports (git)", "ports (rsync)",
+                for name in ("registry", "abi-v4", "ports (git)", "ports (rsync)",
                              "ports (coreutils)", "ports (findutils)")]
 
     def check(self, ci, ports, jobs=None):

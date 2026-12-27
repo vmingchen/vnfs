@@ -72,13 +72,13 @@ Consumers that load the library dynamically must call `vfsi_abi_version()`
 and require `VFSI_ABI_VERSION` before resolving or invoking the rest of the
 API. Attribute structures also carry their size and ABI version.
 
-Older ABI-v3 libraries may lack optional symbols declared in newer headers.
-Check each optional function pointer for `NULL` before calling it, even
-after the ABI check succeeds. The SDK depends directly on the VFSI backend
-crates. Updating an application's separate `vnfs` dependency does not
-change the symbols exported by the C library.
+ABI v4 requires matching headers and library. Rebuild consumers after upgrading.
+Use `vfsi_read_paths_each` for bounded whole-file reads and
+`vfsi_nfs_open_mount_export` for explicit mount mappings. The dynamic loader
+leaves unavailable operations null. Check the functions needed for the chosen
+operation before opening files or publishing callbacks.
 
-ABI v3 retains every ABI-v2 symbol and adds genuinely vectorized `vfsi_openv`,
+Vector operations include `vfsi_openv`,
 `vfsi_closev`, `vfsi_statv`, `vfsi_setattrv`, `vfsi_preadv`, `vfsi_pwritev`,
 `vfsi_mkdirv`, `vfsi_removev`, `vfsi_renamev`, and `vfsi_copyv` calls. They
 return a uniform `vfsi_result`. The overall `index` is the completed count on
@@ -100,9 +100,9 @@ for removal and rename on remote backends and for attribute updates on all
 backends. Linux local removal and rename can also enforce a trailing slash
 at mutation time. Removal, rename, and raw mkdir reject final `/.` operands.
 
-## Scoped object identity (additive ABI v3)
+## Scoped object identity
 
-`vfsi_attrs` is frozen at its ABI-v3 size. Its `fileid` alone is not an object
+`vfsi_attrs.fileid` alone is not an object
 identity: unrelated filesystems or servers can report the same number. Use the
 separate versioned `vfsi_object_id` and these optional exports:
 
@@ -153,10 +153,8 @@ The output header permits rejecting older/smaller layouts without an overrun
 and writing only the supported prefix of larger v1 storage. Future layouts
 must use a new version, not change the stride of existing C structures.
 
-The convenience loader exposes these as optional function pointers. Older
-ABI-v3 libraries remain compatible; Git falls back to ordinary stat/read paths
-when scoped identity is absent or invalid. Build Git against the
-SDK header from `vfsi-c` 0.3.11 or newer when using these exports.
+Git uses the cursor listing with inline identities so a second metadata
+query cannot race the original directory scan.
 
 ## Streaming reads
 
@@ -178,8 +176,7 @@ mountpoint is `/mnt/repos`, use:
 vfsi_nfs_open_mount_export("server", "/exports/repos", "/mnt/repos", &fs);
 ```
 
-The older `vfsi_nfs_open_mount()` remains available and maps the local
-mountpoint to the NFSv4 pseudo-root (`/`). Both constructors require absolute
+Use `"/"` as the export root for the NFSv4 pseudo-root. Supply absolute
 mountpoints and export roots without `..` components. Invalid paths return
 `EINVAL` before a connection is attempted.
 
@@ -261,7 +258,7 @@ values with kernel device IDs.
 
 The optional `vfsi_listdirs_from_cursors` and `vfsi_dir_cursor_free` symbols let
 applications carry native child-directory cursors across their own filtered
-frontiers. The C ABI stays at v3; dynamic loading leaves absent symbols null.
+frontiers.
 Each cohort is bounded and fully validated before callbacks. Cursor inputs are
 consumed after preflight, and each delivered child is owned by the callback:
 retain admitted children for descent and free excluded children. See the header
@@ -277,10 +274,9 @@ path-based or POSIX fallback.
 
 ## Independent I/O outcomes (optional symbols)
 
-`vfsi_preadv_ex` and `vfsi_pwritev_ex` preserve ABI v3 and leave the legacy
-symbols unchanged. Resolve them before dispatch with `vfsi_dynamic_load`.
-If absent, choose the legacy/POSIX path before starting I/O; never replay an
-extended call through fallback after execution.
+Use `vfsi_preadv_ex` and `vfsi_pwritev_ex` for independent outcomes and
+confirmed byte counts. Choose native fallback before dispatch. Replaying
+a failed write can duplicate data.
 
 A successful batch return means the item array contains accepted execution
 outcomes, not that all inputs succeeded. Inspect each `vfsi_io_result.status`

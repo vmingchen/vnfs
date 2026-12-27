@@ -226,7 +226,7 @@ pub unsafe extern "C" fn vfsi_listdirs(
 }
 
 /// Bounded listings with attributes and scoped identity from the same READDIR
-/// observation. ABI-v3 vfsi_attrs is unchanged. Unsupported identity fails
+/// observation. Unsupported identity fails
 /// before any delivery; budgets, cancellation and lock behavior match listdirs.
 /// No additional per-entry GETATTR pass is performed.
 ///

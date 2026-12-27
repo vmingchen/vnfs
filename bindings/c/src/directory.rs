@@ -8,10 +8,6 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use vfsi_sync::DirPageCursor;
 
-/// Additive directory-cohort/cursor API; the C ABI remains version three.
-pub const VFSI_DIRECTORY_CURSORS_VERSION: u32 = 1;
-/// Retained cursor listings with scoped identities from the same observation.
-pub const VFSI_DIRECTORY_CURSOR_IDS_VERSION: u32 = 1;
 /// Maximum number of directory operands in one retained-cursor cohort.
 pub const VFSI_DIRECTORY_COHORT_MAX: u32 = 32;
 
@@ -120,8 +116,7 @@ pub unsafe extern "C" fn vfsi_listdirs_from_cursors(
 
 /// Retained cursor listings with attributes and scoped identity from the same
 /// READDIR observation. No extra GETATTR pass is performed. Unsupported
-/// identities fail before callbacks. ABI-v3 attributes and existing symbols
-/// remain unchanged; dynamically resolve this optional symbol before use.
+/// identities fail before callbacks.
 ///
 /// # Safety
 /// The vfsi_listdirs_from_cursors contract applies, including unconditional
