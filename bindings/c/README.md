@@ -22,7 +22,11 @@ POSIX.1-2008 declarations before any system header, for example with
 `cc -std=c11 -D_POSIX_C_SOURCE=200809L -I path/to/include -c consumer.c`.
 
 Applications that keep VFSI optional at runtime can include
-`include/vfsi_dynamic.h` after the library is installed. Its
+`include/vfsi_dynamic.h` after the library is installed. After a successful listing,
+call `vfsi_validate_listing(&results[i], received[i])` for each input before
+publishing buffered rows. Even an empty directory must report completion.
+
+The helper
 `vfsi_dynamic_load()` resolves the common optional port-facing symbols and
 checks the ABI once, so each application does not need to maintain its own
 `dlsym` declarations. The caller still owns the `dlopen` handle, decides which

@@ -91,6 +91,14 @@ static void release_seed(struct vfsi_dir_cursor *seed)
 int main(void)
 {
     vfsi_dynamic_api api;
+    struct vfsi_listing_result listing = {0};
+    assert(vfsi_validate_listing(NULL, 0) == EIO);
+    assert(vfsi_validate_listing(&listing, 0) == EIO);
+    listing.completion = VFSI_LISTING_COMPLETE;
+    assert(vfsi_validate_listing(&listing, 0) == 0);
+    assert(vfsi_validate_listing(&listing, 1) == EIO);
+    listing.delivered = 1;
+    assert(vfsi_validate_listing(&listing, 1) == 0);
     assert(vfsi_dynamic_load(NULL, RTLD_DEFAULT) == EINVAL);
 
     fixture = OPTIONALS_ABSENT;

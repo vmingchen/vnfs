@@ -54,6 +54,15 @@ typedef struct vfsi_dynamic_api {
                                        size_t, struct vfsi_result *);
 } vfsi_dynamic_api;
 
+/* Validate a successful listing before exposing buffered callbacks. Check
+ * the call status separately so transport errors retain their original errno. */
+#define VFSI_DYNAMIC_LISTING_VALIDATION 1
+static inline int vfsi_validate_listing(const struct vfsi_listing_result *result,
+                                        size_t received) {
+  return result && result->completion == VFSI_LISTING_COMPLETE &&
+         result->delivered == received ? 0 : EIO;
+}
+
 /* Check both halves of the cursor ownership contract before dispatch.
  * Choose a callback signature once, before any entries are delivered. */
 #define VFSI_DYNAMIC_DIRECTORY_HELPERS 1
