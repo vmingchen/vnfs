@@ -943,7 +943,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "nfsv41-sys"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "bindgen",
  "cc",
@@ -1927,7 +1927,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "vfsi-cache"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -1935,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-core"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "bitflags",
  "libc",
@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-nfs"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "bitfields",
  "libc",
@@ -1956,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-posix"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-seaweedfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "flate2",
@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-smb"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "bitfields",
  "futures-util",
@@ -2017,7 +2017,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-sync"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "libc",
  "vfsi-core",

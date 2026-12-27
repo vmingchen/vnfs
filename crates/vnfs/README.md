@@ -29,7 +29,7 @@ for read-only configuration, TLS and cache behavior.
 
 ```toml
 [dependencies]
-vnfs = "0.0.58"
+vnfs = "0.0.59"
 ```
 
 On Ubuntu 24.04 or newer, install the Linux native build prerequisites:

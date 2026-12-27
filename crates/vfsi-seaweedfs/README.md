@@ -4,8 +4,7 @@ Read a batch of SeaweedFS files directly from Rust without mounting FUSE.
 The client looks up many paths in one filer RPC, then fetches data from
 volume servers concurrently. Results preserve input order, including duplicates.
 
-This experimental Linux backend lives in the vNFS workspace. Add it as a
-path dependency, for example `vfsi-seaweedfs = { path = "../vnfs/crates/vfsi-seaweedfs" }`.
+Add this experimental Linux backend with `cargo add vfsi-seaweedfs@0.1.1`.
 Reads use existing SeaweedFS APIs without an NFS gateway or server patch.
 Before enabling writes, check the [server requirements](#experimental-authenticated-writes).
 
@@ -27,10 +26,6 @@ Use the **filer gRPC port** (normally HTTP port + 10000). The root must
 already exist. Both absolute and relative names start there. Use UTF-8
 paths without parent components, trailing slashes or a final `/.`.
 The root itself accepts `/`. Use a dedicated OS thread from async programs.
-
-For coordinated releases, publish `vfsi-seaweedfs` after its VFSI dependencies
-and before `vnfs`. Cargo resolves optional dependencies even for consumers
-that leave the feature off.
 
 On Linux the workspace also provides these types under `vnfs::seaweedfs`.
 Enable the `seaweedfs` feature and import `vnfs::VfsiExt`. You can disable

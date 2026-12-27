@@ -5,14 +5,6 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
-- Rename the Rust I/O error re-export to `IoError` alongside `IoResult`.
-  Use typed `Capabilities` flags, `vread_each_with`, `vopen_each_with`,
-  `Nfs`, `NfsMount::discover` and the Windows I/O Ring `Client` and `new()`.
-  The [Rust migration guide](docs/RUST_API.md#migrating-existing-applications)
-  lists the removed names. C and Python capability values are unchanged.
-- Use `DirectorySymlinkPolicy` for both single-directory and vector paging
-  hooks in `vfsi-sync`. Recursive copy helpers now take batched callbacks.
-
 - Opt into Rust read-ahead, header, byte-range, snapshot, block and listing
   caches on direct Linux NFS
   with `cache_engine="native"` and
@@ -20,6 +12,21 @@ This project follows [Semantic Versioning](https://semver.org/) for the
   and inspect `buffer_stats()`. Sparse reads now fetch only missing ranges
   when cached fragments can be safely reused. Native persistent blockcache
   reads and writes the same backing files and JSON index as the Python engine.
+
+## 2026-12-27 — vnfs 0.0.59, VFSI 0.8.8, vfsi-cache 0.1.2, nfsv41-sys 0.1.31 and vfsi-c 0.3.43
+
+- Add the experimental Linux SeaweedFS backend (`vfsi-seaweedfs` 0.1.1)
+  and NFSv4.2 inter-server COPY with streaming fallback.
+- Share stable filename sorting through `DirEntry::sort_by_file_name`
+  and validate descendant paths without allocating display names through
+  `OperandPaths::relative`. Stage buffered reads in one pass.
+- Rename the Rust I/O error re-export to `IoError` alongside `IoResult`.
+  Use typed `Capabilities` flags, `vread_each_with`, `vopen_each_with`,
+  `Nfs`, `NfsMount::discover` and the Windows I/O Ring `Client` and `new()`.
+  The [Rust migration guide](docs/RUST_API.md#migrating-existing-applications)
+  lists the removed names. C and Python capability values are unchanged.
+- Use `DirectorySymlinkPolicy` for both single-directory and vector paging
+  hooks in `vfsi-sync`. Recursive copy helpers now take batched callbacks.
 
 ## 2026-12-25 — vnfs 0.0.58, VFSI 0.8.7, vfsi-cache 0.1.1, nfsv41-sys 0.1.30 and vfsi-c 0.3.42
 
