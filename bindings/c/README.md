@@ -311,3 +311,12 @@ of shallow listings. Each directory owns a row array and a compact name buffer.
 Read a name with `vfsi_snapshot_name`, move a selected directory's cursor with
 `vfsi_snapshot_take`, and release each directory with `vfsi_snapshot_free`.
 The helper discards the entire group on errors or incomplete delivery.
+
+### Prefetch from existing metadata
+
+Include `vfsi_prefetch.h` and call `vfsi_vprefetch_entries` with an entry
+selector and a content callback. The helper skips unknown sizes, special files
+and files over budget. Successful callbacks use the original index. Supply
+distinct remaining-byte and delivered-count outputs. Reuse the remaining
+budget across groups and keep ordinary reads available for misses. Paths can
+change between listing and reading.
