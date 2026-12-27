@@ -303,3 +303,11 @@ filehandle and version evidence. Stream and path reads bypass this cache.
 Concurrent external writes can yield mixed data until reopen. The store
 starts cold on every session, trusts local storage and has no checksums.
 See [vfsi-cache](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-cache).
+
+### Keep directory entries after a listing
+
+Include `vfsi_snapshot.h` and call `vfsi_vsnapshot` to keep a bounded group
+of shallow listings. Each directory owns a row array and a compact name buffer.
+Read a name with `vfsi_snapshot_name`, move a selected directory's cursor with
+`vfsi_snapshot_take`, and release each directory with `vfsi_snapshot_free`.
+The helper discards the entire group on errors or incomplete delivery.
