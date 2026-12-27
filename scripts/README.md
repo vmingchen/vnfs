@@ -47,15 +47,24 @@ batching tests in CI and timing campaigns separate.
 After temporarily pointing the Rust ports' `vnfs` dependency at this checkout:
 
 ```sh
-bash scripts/test-ports-local.sh "$HOME/gh"
+export CARGO_TARGET_DIR="$PWD/target"
+export VFSI_PORTS_ROOT="$HOME/gh"
+bash scripts/test-ports-local.sh
 ```
 
 The script verifies dependency resolution, runs shared helper regressions and
 Rust port tests, builds Git/rsync against this checkout's C header/library, and
 checks C port parity. Configure rsync with `--enable-vfsi` first. It does not
 fetch, reset, patch, commit or publish application checkouts. Build artifacts and
-Cargo lockfiles may be updated. This checks local/kernel-backed behavior; run
-`bash scripts/test-ports-nfs.sh` separately for NFSv4.1/v4.2 parity with a live export.
+Cargo lockfiles may be updated.
+
+For live NFSv4.1/v4.2 parity, keep both variables set and run
+`bash scripts/test-ports-nfs.sh` with `VFSI_NFS_EXPORT_DIR` set to the backing
+directory of a writable loopback export. Set `VFSI_NFS_PORT` for ports other
+than 2049. Without `CARGO_TARGET_DIR`, the live script looks for Rust binaries
+in each port's target directory. It accepts the coreutils multicall binary or
+individual utilities. The checks require RPC activity for recursive ls and du
+and verify that cp prefetched both source files.
 
 The compatibility workflow runs on relevant pushes on any branch and pull
 requests, schedule and manual dispatch. It derives all four application jobs from

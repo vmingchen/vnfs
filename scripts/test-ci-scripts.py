@@ -1714,8 +1714,6 @@ class EcosystemBaselineTests(unittest.TestCase):
         commands = []
 
         def run(command, *args, **kwargs):
-            # The gate's local wrapper passes commands as positional arguments;
-            # its final parity checks pass a list directly.
             command = [command, *args] if isinstance(command, str) else list(command)
             commands.append(command)
             cwd = Path(kwargs.get('cwd', self.root))
@@ -1729,16 +1727,17 @@ class EcosystemBaselineTests(unittest.TestCase):
                 binary = cwd / kwargs['env']['CARGO_TARGET_DIR'] / 'debug/find'
                 binary.parent.mkdir(parents=True, exist_ok=True)
                 binary.write_text('fake binary')
-            if len(command) > 1 and str(command[0]).endswith('/debug/find'):
-                if not Path(command[0]).is_file():
-                    raise FileNotFoundError(command[0])
+            if command == [sys.executable, '-E', 'tests/vfsi_port.py']:
+                target = Path(kwargs['env']['CARGO_TARGET_DIR'])
+                self.assertEqual(target, self.root / 'cache')
+                self.assertTrue((target / 'debug/find').is_file())
             return subprocess.CompletedProcess(command, 0, stdout=b'parity\n')
 
         with patch.dict(os.environ, CARGO_TARGET_DIR='cache'), patch.object(
             sys, 'argv', ['check-rust.py', 'unused', 'a' * 40, 'findutils']
         ), patch.object(subprocess, 'run', side_effect=run):
             main()
-        self.assertTrue((self.root / 'cache/debug/find').is_file())
+        self.assertIn([sys.executable, '-E', 'tests/vfsi_port.py'], commands)
         self.assertFalse(any(command[:2] == ['git', 'apply'] for command in commands))
 
 
@@ -1754,6 +1753,13 @@ class DevelopmentPortRunnerTests(unittest.TestCase):
             ports = temp / "ports"
             for port in ("coreutils", "findutils", "git", "rsync"):
                 (ports / f"vfsi-port-{port}" / ".git").mkdir(parents=True)
+            parity = ports / "vfsi-port-findutils/tests/vfsi_port.py"
+            parity.parent.mkdir()
+            parity.write_text(
+                'import os\nif not __debug__: raise RuntimeError("parity assertions disabled")\n'
+                'with open(os.environ["CALL_LOG"], "a") as log:\n'
+                '    print("parity", os.environ["CARGO_TARGET_DIR"], file=log)\n'
+            )
             rsync = ports / "vfsi-port-rsync"
             (rsync / "config.h").write_text("#define SUPPORT_VFSI 1\n")
             for script in (
@@ -1778,7 +1784,7 @@ class DevelopmentPortRunnerTests(unittest.TestCase):
             result = subprocess.run(
                 ["bash", str(runner), str(ports)], cwd=temp,
                 env=dict(os.environ, PATH=str(bins) + os.pathsep + os.environ["PATH"],
-                         CARGO_TARGET_DIR="cache", CALL_LOG=str(log),
+                         CARGO_TARGET_DIR="cache", CALL_LOG=str(log), PYTHONOPTIMIZE="1",
                          TEST_METADATA=json.dumps({"packages": [{
                              "name": "vnfs", "manifest_path": str(platform / "crates/vnfs/Cargo.toml"),
                          }]})),
@@ -1788,6 +1794,7 @@ class DevelopmentPortRunnerTests(unittest.TestCase):
             calls = log.read_text().splitlines()
             target = temp / "cache"
             targets = [call for call in calls if call.startswith("cargo ")]
+            self.assertIn(f"parity {target}", calls)
             self.assertTrue(targets)
             self.assertEqual(set(targets), {f"cargo {target}"})
             self.assertEqual([call for call in calls if call.startswith("make ")],
@@ -1817,10 +1824,14 @@ class LivePortRunnerCleanupTests(unittest.TestCase):
                     path.write_text("#!/bin/sh\nset -eu\n" + body)
                     path.chmod(0o755)
 
-                for name in ("ls", "du", "cp", "rm", "rmdir"):
-                    executable(ports / "vfsi-port-coreutils/target/debug" / name, "exit 42\n")
+                if unmount_status == "0":
+                    executable(temp / "cache/debug/coreutils", 'test "$1" = ls; exit 42\n')
+                    executable(temp / "cache/debug/find", "exit 42\n")
+                else:
+                    for name in ("ls", "du", "cp", "rm", "rmdir"):
+                        executable(ports / "vfsi-port-coreutils/target/debug" / name, "exit 42\n")
+                    executable(ports / "vfsi-port-findutils/target/debug/find", "exit 42\n")
                 for name in (
-                    "vfsi-port-findutils/target/debug/find",
                     "vfsi-port-git/git",
                     "vfsi-port-rsync/rsync",
                 ):
@@ -1852,6 +1863,7 @@ class LivePortRunnerCleanupTests(unittest.TestCase):
                     REAL_MKTEMP=shutil.which("mktemp"),
                     TEST_WORK=str(work),
                     UNMOUNT_STATUS=unmount_status,
+                    CARGO_TARGET_DIR=str(temp / "cache") if unmount_status == "0" else "",
                 )
                 result = subprocess.run(
                     ["bash", str(runner)], env=env, capture_output=True, text=True,

@@ -52,20 +52,8 @@ def main():
         else:
             run('cargo', 'test', '--locked', '--features', 'vnfs', '--lib')
             run('cargo', 'build', '--locked', '--features', 'vnfs')
-            binary = Path(env['CARGO_TARGET_DIR']).resolve() / 'debug/find'
-            fixture = checkout / 'fixture'
-            (fixture / 'sub').mkdir(parents=True)
-            (fixture / 'sub/file').write_text('data')
-            (fixture / 'alias').symlink_to('sub')
-            for expression in [['-printf', '%p %i %m %n %s\\n'], ['-maxdepth', '0'],
-                               ['-depth'], ['-name', 'sub', '-prune', '-o', '-print'], ['-size', '4c']]:
-                outputs = []
-                for mode in ['off', 'local']:
-                    result = subprocess.run([str(binary), str(fixture), *expression],
-                        env=dict(env, LC_ALL='C', VNFS_IMPL=mode), capture_output=True, check=True)
-                    outputs.append(sorted(result.stdout.splitlines()))
-                if outputs[0] != outputs[1]:
-                    raise RuntimeError(f'find CLI parity failed: {expression}')
+            # The pinned port checks CLI parity and verifies vector traversal ran.
+            run(sys.executable, '-E', 'tests/vfsi_port.py')
     print(f'{port}: pinned source passed against development vnfs')
 
 

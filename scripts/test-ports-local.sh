@@ -46,12 +46,15 @@ find="$ports_root/vfsi-port-findutils"
 (
     cd "$core"
     cargo test -p uu_cp -p uu_du -p uu_ls -p uucore --lib \
-        --features uu_cp/vnfs,uu_du/vnfs,uu_ls/vnfs,uucore/vnfs -- vfsi:: vnfs:: nfs:: colors::vfsi_colors::
+        --features uu_cp/vnfs,uu_du/vnfs,uu_ls/vnfs,uucore/vnfs
+    cargo build --no-default-features --features "cp du ls rm rmdir feat_vnfs"
     cargo check -p uu_rm -p uu_rmdir --features uu_rm/vnfs,uu_rmdir/vnfs
 )
 (
     cd "$find"
     cargo test --features vnfs --lib
+    cargo build --features vnfs
+    python3 -E tests/vfsi_port.py
     cargo check --no-default-features
 )
 # Git's Makefile links target/release/libgitcore.a inside its own checkout.
