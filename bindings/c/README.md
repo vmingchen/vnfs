@@ -48,7 +48,14 @@ on glibc versions before 2.34, where `dlsym` is provided by a separate library.
 
 ## Open a mounted path
 
-Include `vfsi_mount.h` with POSIX.1-2008 declarations enabled. Call
+Include `vfsi_mount.h` with POSIX.1-2008 declarations enabled.
+Ports can use `vfsi_selected_backend(getenv("VFSI_IMPL"))` to select `local`
+(including the `dummy` alias) or `nfs`. A null result means native fallback.
+`vfsi_mount_options_from_env(whole_mount)` borrows `VFSI_HOST`, `VFSI_EXPORT`
+and `VFSI_MOUNT` for an immediate open. Keep the environment stable until
+the call returns.
+
+Call
 `vfsi_nfs_open_path(&api, path, NULL, &fs, &scope)` to inherit the kernel
 mount settings. For explicit overrides pass a `vfsi_mount_options` pointer
 and a canonical absolute path. Set `whole_mount` when traversal can leave

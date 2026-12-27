@@ -23,7 +23,7 @@ for standard in c99 c11; do
 done
 "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror -x c++ \
     -I "$root/bindings/c/include" -fsyntax-only "$work/headers.c"
-for test in posix-fields dynamic-loader snapshot; do
+for test in posix-fields dynamic-loader snapshot mount-options; do
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
         -I "$root/bindings/c/include" "$root/bindings/c/tests/$test.c" -o "$work/$test"
     "$work/$test"

@@ -13,6 +13,23 @@ struct vfsi_mount_options {
     bool whole_mount;
 };
 
+/* Normalize explicit port selection. NULL keeps native traversal active. */
+static inline const char *vfsi_selected_backend(const char *value)
+{
+    if (value && (!strcmp(value, "local") || !strcmp(value, "dummy")))
+        return "local";
+    return value && !strcmp(value, "nfs") ? "nfs" : NULL;
+}
+
+/* Borrow overrides for the next open. Do not retain across environment changes. */
+static inline struct vfsi_mount_options vfsi_mount_options_from_env(bool whole_mount)
+{
+    struct vfsi_mount_options options = {
+        getenv("VFSI_HOST"), getenv("VFSI_EXPORT"), getenv("VFSI_MOUNT"), whole_mount
+    };
+    return options;
+}
+
 static inline bool vfsi_path_under(const char *path, const char *root)
 {
     size_t len = strlen(root);
