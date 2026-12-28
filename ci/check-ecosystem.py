@@ -128,7 +128,7 @@ def main() -> None:
                  *(p['revision'] for group in versions for p in baseline[group].values())]
     if any(SHA.fullmatch(rev) is None for rev in revisions):
         raise SystemExit('baseline revisions must be full Git SHAs')
-    if baseline['c']['package'] != sdk['name'] or sdk['name'] != 'vfsi-c' or not matches_integer(baseline['c']['abi'], 3):
+    if baseline['c']['package'] != sdk['name'] or sdk['name'] != 'vfsi-c' or not matches_integer(baseline['c']['abi'], 4):
         raise SystemExit('invalid C package/ABI baseline')
     print(f"validated {len(components)} ecosystem components and package baseline")
 

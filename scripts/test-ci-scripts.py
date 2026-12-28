@@ -1648,7 +1648,7 @@ class EcosystemBaselineTests(unittest.TestCase):
         for name, field, replacement, message in [
             ('ports', 'schema_version = 1', 'schema_version = true', 'schema_version'),
             ('versions', 'schema_version = 1', 'schema_version = 1.0', 'schema'),
-            ('versions', 'abi = 3', 'abi = 3.0', 'ABI'),
+            ('versions', 'abi = 4', 'abi = 4.0', 'ABI'),
         ]:
             with self.subTest(name=name, field=field):
                 path = self.root / 'ecosystem' / f'{name}.toml'
