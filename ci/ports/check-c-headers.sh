@@ -17,6 +17,9 @@ cat >"$work/headers.c" <<'C'
 #error "Expected VFSI ABI version 4"
 #endif
 C
+# Catch missing declarations before the live backend jobs build the smoke test.
+"${CC:-cc}" -Wall -Wextra -Werror -I "$root/bindings/c/include" \
+    -fsyntax-only "$root/bindings/c/tests/smoke.c"
 for standard in c99 c11; do
     "${CC:-cc}" -std="$standard" -Wall -Wextra -Werror \
         -I "$root/bindings/c/include" -fsyntax-only "$work/headers.c"
