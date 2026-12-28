@@ -18,14 +18,14 @@ vfsi-ioring = { path = "C:/dev/vnfs/crates/vfsi-ioring" }
 
 ## Read two files in one batch
 
-Save this as `src/main.rs` and run `cargo run` from your application directory. One call reads the manifest and the source file in input order.
+Run this example in a project with a manifest and a README. One call reads both files in input order.
 
 ```rust
 use vfsi_ioring::{new, VfsiExt};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = new()?;
-    let paths = ["Cargo.toml", "src/main.rs"];
+    let paths = ["Cargo.toml", "README.md"];
     let files = client.vread(&paths)?;
     for (path, bytes) in paths.iter().zip(files) {
         println!("{path} contains {} bytes", bytes.len());

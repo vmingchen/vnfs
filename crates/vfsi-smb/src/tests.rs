@@ -44,8 +44,8 @@ fn bounded_runtime_drives_concurrent_callers_and_background_tasks() {
 fn standalone_create_distinguishes_invalid_replies_from_server_rejections() {
     let mut frame = smb2::client::Frame {
         header: smb2::msg::header::Header::new_request(Command::Close),
-        body: Vec::new(),
-        raw: Vec::new(),
+        body: smb2::Bytes::new(),
+        raw: smb2::Bytes::new(),
     };
     frame.header.status = NtStatus::ACCESS_DENIED;
     let error = protocol::decode_standalone_create(&frame, |_| {
@@ -2023,8 +2023,8 @@ fn write_test_frame(command: Command, status: NtStatus, count: Option<u32>) -> s
     }
     smb2::client::Frame {
         header,
-        body: body.into_inner(),
-        raw: Vec::new(),
+        body: body.into_inner().into(),
+        raw: smb2::Bytes::new(),
     }
 }
 

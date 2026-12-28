@@ -387,8 +387,8 @@ mod tests {
     fn no_such_file_is_eof_only_for_the_first_directory_query() {
         let mut frame = smb2::client::Frame {
             header: smb2::msg::header::Header::new_request(Command::QueryDirectory),
-            body: Vec::new(),
-            raw: Vec::new(),
+            body: smb2::Bytes::new(),
+            raw: smb2::Bytes::new(),
         };
         let class = FileInformationClass::FileBothDirectoryInformation;
         frame.header.status = NtStatus::NO_SUCH_FILE;
