@@ -16,7 +16,7 @@ libc.workspace = true
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_SystemServices", "Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_SystemServices"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_SystemServices", "Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_SystemServices"] }
 
 [features]
 default = []
