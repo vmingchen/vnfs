@@ -5,6 +5,18 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Opt into Rust read-ahead, header, byte-range, snapshot, block and listing
+  caches on direct Linux NFS
+  with `cache_engine="native"` and
+  matching nfs4fs and vfsi-fsspec builds. Configure `cache_memory_bytes`
+  and inspect `buffer_stats()`. Sparse reads now fetch only missing ranges
+  when cached fragments can be safely reused. Native persistent blockcache
+  reads and writes the same backing files and JSON index as the Python engine.
+
+## 2026-12-28 — vnfs 0.0.60, VFSI 0.8.9, vfsi-cache 0.1.3, vfsi-seaweedfs 0.1.2, nfsv41-sys 0.1.32 and vfsi-c 0.3.44
+
+- Bound traversal and file prefetch work, share backend selection across
+  applications and support recursive inventory on SeaweedFS.
 - C ABI v4 requires rebuilding consumers. Replace `vfsi_read_paths` and
   `vfsi_read_paths_with_limit` with `vfsi_vread_each`. Pass `SIZE_MAX`
   for unrestricted limits. Use the input index to recover the path and inspect
@@ -15,14 +27,6 @@ This project follows [Semantic Versioning](https://semver.org/) for the
   and `vfsi_local_open_mount`. Use `vfsi_vlist` for owned shallow listings
   and `vfsi_vvisit` for callbacks,
   selecting child cursors and object identities independently.
-
-- Opt into Rust read-ahead, header, byte-range, snapshot, block and listing
-  caches on direct Linux NFS
-  with `cache_engine="native"` and
-  matching nfs4fs and vfsi-fsspec builds. Configure `cache_memory_bytes`
-  and inspect `buffer_stats()`. Sparse reads now fetch only missing ranges
-  when cached fragments can be safely reused. Native persistent blockcache
-  reads and writes the same backing files and JSON index as the Python engine.
 
 ## 2026-12-27 — vnfs 0.0.59, VFSI 0.8.8, vfsi-cache 0.1.2, nfsv41-sys 0.1.31 and vfsi-c 0.3.43
 

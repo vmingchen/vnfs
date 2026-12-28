@@ -15,7 +15,7 @@ and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core
 
 ```toml
 [dependencies]
-vfsi-nfs = "0.8.8"
+vfsi-nfs = "0.8.9"
 ```
 
 ```rust,no_run
@@ -165,8 +165,8 @@ between opens. Enable the `cache` feature and add `vfsi-cache`.
 
 ```toml
 [dependencies]
-vfsi-nfs = { version = "0.8.8", features = ["cache"] }
-vfsi-cache = "0.1.2"
+vfsi-nfs = { version = "0.8.9", features = ["cache"] }
+vfsi-cache = "0.1.3"
 ```
 
 Give each connection a private local directory. Use the returned client
