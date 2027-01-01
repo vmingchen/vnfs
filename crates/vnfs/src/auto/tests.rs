@@ -500,138 +500,33 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
         .unwrap_err();
     assert_eq!(error.cause().kind(), crate::ErrorKind::FileTooLarge);
     assert_eq!(error.index(), Some(0));
-    let cursor = {
-        let page_inputs: &[&Path] = &[Path::new("/dir")];
-        vfsi_core::internal::collect_vec_result(
-            client.read_dir_pages_with_fields(
-                page_inputs,
-                Attributes::MODE,
-                vec![None],
-                1,
-                10,
-                DirectorySymlinkPolicy::Follow,
-            ),
-            page_inputs.len(),
-        )
-    }
-    .unwrap()
-    .remove(0)
-    .1
-    .unwrap();
+    let read_page = |fs: &Auto, path: &str, cursor| {
+        vfsi_core::internal::collect_one(fs.read_dir_pages_with_fields(
+            &[Path::new(path)],
+            Attributes::MODE,
+            vec![cursor],
+            1,
+            10,
+            DirectorySymlinkPolicy::Follow,
+        ))
+    };
+    let first_page = || read_page(&client, "/dir", None).unwrap();
     let other = Auto::new(root.path()).unwrap();
-    assert_eq!(
-        ({
-            let page_inputs: &[&Path] = &[Path::new("/dir")];
-            vfsi_core::internal::collect_vec_result(
-                other.read_dir_pages_with_fields(
-                    page_inputs,
-                    Attributes::MODE,
-                    vec![Some(cursor)],
-                    1,
-                    10,
-                    DirectorySymlinkPolicy::Follow,
-                ),
-                page_inputs.len(),
-            )
-        }
-        .err()
-        .unwrap()
-        .cause())
-        .kind(),
-        std::io::ErrorKind::InvalidInput
-    );
-    let cursor = {
-        let page_inputs: &[&Path] = &[Path::new("/dir")];
-        vfsi_core::internal::collect_vec_result(
-            client.read_dir_pages_with_fields(
-                page_inputs,
-                Attributes::MODE,
-                vec![None],
-                1,
-                10,
-                DirectorySymlinkPolicy::Follow,
-            ),
-            page_inputs.len(),
-        )
+    for (fs, path) in [(&other, "/dir"), (&client, "/other")] {
+        let cursor = first_page().1.unwrap();
+        let error = read_page(fs, path, Some(cursor)).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
-    .unwrap()
-    .remove(0)
-    .1
-    .unwrap();
-    assert_eq!(
-        ({
-            let page_inputs: &[&Path] = &[Path::new("/other")];
-            vfsi_core::internal::collect_vec_result(
-                client.read_dir_pages_with_fields(
-                    page_inputs,
-                    Attributes::MODE,
-                    vec![Some(cursor)],
-                    1,
-                    10,
-                    DirectorySymlinkPolicy::Follow,
-                ),
-                page_inputs.len(),
-            )
-        }
-        .err()
-        .unwrap()
-        .cause())
-        .kind(),
-        std::io::ErrorKind::InvalidInput
-    );
-    let cursor = {
-        let page_inputs: &[&Path] = &[Path::new("/dir")];
-        vfsi_core::internal::collect_vec_result(
-            client.read_dir_pages_with_fields(
-                page_inputs,
-                Attributes::MODE,
-                vec![None],
-                1,
-                10,
-                DirectorySymlinkPolicy::Follow,
-            ),
-            page_inputs.len(),
-        )
-    }
-    .unwrap()
-    .remove(0)
-    .1
-    .unwrap();
-    let (page, next, _) = {
-        let page_inputs: &[&Path] = &[Path::new("/dir")];
-        vfsi_core::internal::collect_vec_result(
-            client.read_dir_pages_with_fields(
-                page_inputs,
-                Attributes::MODE,
-                vec![Some(cursor)],
-                1,
-                10,
-                DirectorySymlinkPolicy::Follow,
-            ),
-            page_inputs.len(),
-        )
-    }
-    .unwrap()
-    .remove(0);
+
+    let (first, cursor, _) = first_page();
+    let (page, next, _) = read_page(&client, "/dir", Some(cursor.unwrap())).unwrap();
+    assert_eq!(first.entries.len(), 1);
     assert_eq!(page.entries.len(), 1);
-    assert_eq!(page.entries[0].path().parent(), Some(Path::new("/dir")));
+    let mut paths = [first.entries[0].path(), page.entries[0].path()];
+    paths.sort_unstable();
+    assert_eq!(paths, [Path::new("/dir/a"), Path::new("/dir/b")]);
     if let Some(cursor) = next {
-        let (page, next, _) = {
-            let page_inputs: &[&Path] = &[Path::new("/dir")];
-            vfsi_core::internal::collect_vec_result(
-                client.read_dir_pages_with_fields(
-                    page_inputs,
-                    Attributes::MODE,
-                    vec![Some(cursor)],
-                    1,
-                    10,
-                    DirectorySymlinkPolicy::Follow,
-                ),
-                page_inputs.len(),
-            )
-        }
-        .unwrap()
-        .remove(0);
+        let (page, next, _) = read_page(&client, "/dir", Some(cursor)).unwrap();
         assert!(page.entries.is_empty());
         assert!(next.is_none());
     }
