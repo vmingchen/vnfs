@@ -197,25 +197,33 @@ impl NfsMount {
         let mut seen = std::collections::HashMap::<_, Result<(usize, usize), usize>>::new();
         for (i, path) in paths.iter().enumerate() {
             let operand = path.as_ref().as_os_str();
-            if let Some(&Err(index)) = seen.get(operand) {
-                let (_, error): &(usize, std::io::Error) = &result.errors[index];
-                let copy = error
-                    .raw_os_error()
-                    .map(std::io::Error::from_raw_os_error)
-                    .unwrap_or_else(|| std::io::Error::new(error.kind(), error.to_string()));
-                result.errors.push((i, copy));
-                continue;
-            }
-            if let Some(&Ok((index, slot))) = seen.get(operand) {
-                let group: &mut MountGroup = &mut result.groups[index];
-                group.indices.push(i);
-                group.paths.push(group.paths[slot].clone());
-                continue;
-            }
+            let vacant = match seen.entry(operand) {
+                std::collections::hash_map::Entry::Vacant(entry) => entry,
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    match *entry.get() {
+                        Err(index) => {
+                            let (_, error) = &result.errors[index];
+                            let copy = error
+                                .raw_os_error()
+                                .map(std::io::Error::from_raw_os_error)
+                                .unwrap_or_else(|| {
+                                    std::io::Error::new(error.kind(), error.to_string())
+                                });
+                            result.errors.push((i, copy));
+                        }
+                        Ok((index, slot)) => {
+                            let group = &mut result.groups[index];
+                            group.indices.push(i);
+                            group.paths.push(group.paths[slot].clone());
+                        }
+                    }
+                    continue;
+                }
+            };
             let discovered = Self::map_operand(path.as_ref(), policy, &mut table);
             match discovered {
                 Err(error) => {
-                    seen.insert(operand, Err(result.errors.len()));
+                    vacant.insert(Err(result.errors.len()));
                     result.errors.push((i, error));
                 }
                 Ok((mount, mapped)) => {
@@ -232,7 +240,7 @@ impl NfsMount {
                             result.groups.len() - 1
                         });
                     let group = &mut result.groups[index];
-                    seen.insert(operand, Ok((index, group.paths.len())));
+                    vacant.insert(Ok((index, group.paths.len())));
                     group.indices.push(i);
                     group.paths.push(mapped);
                 }
@@ -301,6 +309,9 @@ mod tests {
             let group = &result.groups[0];
             let mount = group.mount_root().unwrap();
             let expected = Path::new("/").join(path.strip_prefix(mount.local_path()).unwrap());
+            let (single, mapped) = NfsMount::discover_at_root(&path, policy).unwrap();
+            assert_eq!(single, mount);
+            assert_eq!(mapped, expected);
             assert_eq!(group.paths(), [expected]);
         }
     }
