@@ -289,6 +289,11 @@ impl<'a> OperandPaths<'a> {
         Self { typed, root }
     }
 
+    /// The backend path to start traversal at, before rendering results.
+    pub fn backend_root(&self) -> &'a Path {
+        self.root
+    }
+
     /// Preserve the exact operand for the root, including redundant separators.
     pub fn render(&self, path: &Path) -> IoResult<PathBuf> {
         let suffix = self.relative(path)?;
@@ -349,6 +354,11 @@ mod tests {
     #[test]
     fn operand_relative_validates_without_rendering() {
         let mapper = super::OperandPaths::new(Path::new("./display"), Path::new("/root"));
+        assert_eq!(mapper.backend_root(), Path::new("/root"));
+        assert_eq!(
+            mapper.render(mapper.backend_root()).unwrap(),
+            Path::new("./display")
+        );
         for (path, suffix) in [
             ("/root", ""),
             ("/root/child", "child"),
