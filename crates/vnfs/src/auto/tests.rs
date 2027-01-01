@@ -185,6 +185,21 @@ fn require_live_direct_route(client: &Auto, path: &Path) {
     );
 }
 
+fn read_page(
+    fs: &Auto,
+    path: &str,
+    cursor: Option<vfsi_sync::DirPageCursor>,
+) -> std::io::Result<vfsi_sync::DirectoryPage> {
+    vfsi_core::internal::collect_one(fs.read_dir_pages_with_fields(
+        &[Path::new(path)],
+        crate::Attributes::MODE,
+        vec![cursor],
+        1,
+        10,
+        DirectorySymlinkPolicy::Follow,
+    ))
+}
+
 #[test]
 fn child_seeds_recheck_routing_and_keep_owner_validation() {
     use crate::Attributes;
@@ -194,22 +209,7 @@ fn child_seeds_recheck_routing_and_keep_owner_validation() {
     client.write("/dir/a", b"x").unwrap();
     client.write("/dir/b", b"x").unwrap();
     for reroute in [false, true] {
-        let (first, next, _) = {
-            let page_inputs: &[&Path] = &[Path::new("/dir")];
-            vfsi_core::internal::collect_vec_result(
-                client.read_dir_pages_with_fields(
-                    page_inputs,
-                    Attributes::MODE,
-                    vec![None],
-                    1,
-                    10,
-                    DirectorySymlinkPolicy::Follow,
-                ),
-                page_inputs.len(),
-            )
-        }
-        .unwrap()
-        .remove(0);
+        let (first, next, _) = read_page(&client, "/dir", None).unwrap();
         let mut saved = next.unwrap().into_state::<RoutedDirectoryCursor>().unwrap();
         if reroute {
             saved.backend_path = "/obsolete".into();
@@ -240,46 +240,12 @@ fn child_seeds_recheck_routing_and_keep_owner_validation() {
             );
         }
     }
-    let (_, next, _) = {
-        let page_inputs: &[&Path] = &[Path::new("/dir")];
-        vfsi_core::internal::collect_vec_result(
-            client.read_dir_pages_with_fields(
-                page_inputs,
-                Attributes::MODE,
-                vec![None],
-                1,
-                10,
-                DirectorySymlinkPolicy::Follow,
-            ),
-            page_inputs.len(),
-        )
-    }
-    .unwrap()
-    .remove(0);
+    let (_, next, _) = read_page(&client, "/dir", None).unwrap();
     let saved = next.unwrap().into_state::<RoutedDirectoryCursor>().unwrap();
     let seed = vfsi_sync::DirPageCursor::new(RoutedChildDirectoryCursor(saved));
     let other = Auto::new(root.path()).unwrap();
-    assert_eq!(
-        ({
-            let page_inputs: &[&Path] = &[Path::new("/dir")];
-            vfsi_core::internal::collect_vec_result(
-                other.read_dir_pages_with_fields(
-                    page_inputs,
-                    Attributes::MODE,
-                    vec![Some(seed)],
-                    1,
-                    10,
-                    DirectorySymlinkPolicy::Follow,
-                ),
-                page_inputs.len(),
-            )
-        }
-        .err()
-        .unwrap()
-        .cause())
-        .kind(),
-        std::io::ErrorKind::InvalidInput
-    );
+    let error = read_page(&other, "/dir", Some(seed)).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 }
 
 #[test]
@@ -480,7 +446,6 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
 
 #[test]
 fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
-    use crate::{Attributes, ListDirOptions, VfsiExt};
     let root = tempfile::tempdir().unwrap();
     let client = Auto::new(root.path()).unwrap();
     client.mkdir("/dir").unwrap();
@@ -500,16 +465,6 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
         .unwrap_err();
     assert_eq!(error.cause().kind(), crate::ErrorKind::FileTooLarge);
     assert_eq!(error.index(), Some(0));
-    let read_page = |fs: &Auto, path: &str, cursor| {
-        vfsi_core::internal::collect_one(fs.read_dir_pages_with_fields(
-            &[Path::new(path)],
-            Attributes::MODE,
-            vec![cursor],
-            1,
-            10,
-            DirectorySymlinkPolicy::Follow,
-        ))
-    };
     let first_page = || read_page(&client, "/dir", None).unwrap();
     let other = Auto::new(root.path()).unwrap();
     for (fs, path) in [(&other, "/dir"), (&client, "/other")] {

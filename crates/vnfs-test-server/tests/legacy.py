@@ -375,7 +375,6 @@ def restart_reclaim(control, *, restarting):
     expect_op(reply, LOCK)
 
 
-
 def callback_reply(listener, *, file=None, state=None, status=0, auth_sys=False, attrs=None,
                    before_reply=None):
     with listener.accept()[0] as conn, conn.makefile("rb") as stream:

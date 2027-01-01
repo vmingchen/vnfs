@@ -334,7 +334,6 @@ else:
         self.assertEqual(self.run_script(FAIL_STATUS="17").returncode, 17)
 
 
-
 class RustRunnerTests(unittest.TestCase):
     adapters = ("vfsi-python", "nfs4fs", "vsmb", "vseaweedfs")
 
@@ -2087,7 +2086,6 @@ class PromotionGateTests(unittest.TestCase):
         with patch("subprocess.check_output") as query, self.assertRaises(ValueError):
             self.verify("vmingchen/vnfs", "main")
         query.assert_not_called()
-
 
 
 class CSDKTests(unittest.TestCase):
