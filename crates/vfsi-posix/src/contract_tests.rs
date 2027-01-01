@@ -2455,27 +2455,14 @@ mod tests {
     fn dummy_reports_special_file_types() {
         let (root, mut fs) = fs("special-types");
         let real = root.0.join("fifo");
-        let c = std::ffi::CString::new(real.to_str().unwrap()).unwrap();
-        unsafe { libc::mkfifo(c.as_ptr(), 0o644) };
-
-        let sock_path = root.0.join("sock");
-        let sock_c = std::ffi::CString::new(sock_path.to_str().unwrap()).unwrap();
-        let fd = unsafe {
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
-            let mut addr: libc::sockaddr_un = std::mem::zeroed();
-            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-            let bytes = sock_c.as_bytes();
-            for (i, b) in bytes.iter().take(107).enumerate() {
-                addr.sun_path[i] = *b as libc::c_char;
-            }
-            libc::bind(
-                fd,
-                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        let c = std::ffi::CString::new(real.as_os_str().as_encoded_bytes()).unwrap();
+        if unsafe { libc::mkfifo(c.as_ptr(), 0o644) } != 0 {
+            panic!(
+                "creating test FIFO failed: {}",
+                std::io::Error::last_os_error()
             );
-            fd
-        };
-        assert!(fd >= 0);
+        }
+        let _listener = std::os::unix::net::UnixListener::bind(root.0.join("sock")).unwrap();
 
         assert_eq!(
             fs.stat_impl(Path::new("/fifo")).unwrap().ftype,
@@ -2494,8 +2481,6 @@ mod tests {
             .unwrap();
         assert!(listed.iter().any(|e| e.ftype == VfType::Fifo));
         assert!(listed.iter().any(|e| e.ftype == VfType::Socket));
-
-        unsafe { libc::close(fd) };
     }
 
     #[test]
