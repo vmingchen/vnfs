@@ -18,6 +18,10 @@ static int list(struct vfsi_fs *fs, const char *const *dirs, struct vfsi_dir_cur
                 struct vfsi_listing *results) {
     (void)fs; (void)dirs; (void)seeds; (void)options;
     assert(count == 2 && flags == VFSI_LIST_CHILDREN);
+    for (size_t i = 0; i < count; ++i) {
+        assert(!results[i].storage && !results[i].entries);
+        assert(!results[i].count && !results[i].path_bytes);
+    }
     row = (struct vfsi_entry){ .name="child", .name_len=name_len, .cursor=(void *)&seed,
         .attrs={.struct_size=sizeof(row.attrs), .abi_version=VFSI_ABI_VERSION,
                 .ftype=VFSI_FTYPE_DIRECTORY, .returned=VFSI_ATTR_MODE} };

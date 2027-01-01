@@ -26,7 +26,7 @@ static inline int vfsi_vsnapshot(const vfsi_dynamic_api *api, struct vfsi_fs *fs
     return EINVAL;
   for (size_t i = 0; i < count; ++i)
     if (!out[i] || !paths[i]) return EINVAL;
-  memset(lists, 0, sizeof(lists));
+  memset(lists, 0, count * sizeof(*lists));
   int rc = api->vlist(fs, paths, seeds, count, options, VFSI_LIST_CHILDREN, lists);
   size_t bytes = options->max_path_bytes, entries = options->max_entries;
   const uint32_t required = options->attributes | VFSI_ATTR_MODE;
