@@ -367,8 +367,8 @@ fn copy_source_test_response(command: Command, status: NtStatus) -> Result<Frame
     header.status = status;
     Ok(Frame {
         header,
-        body: Vec::new(),
-        raw: Vec::new(),
+        body: smb2::Bytes::new(),
+        raw: smb2::Bytes::new(),
     })
 }
 
@@ -1133,8 +1133,8 @@ mod copy_results_tests {
             header.status = status;
             let mut frame = smb2::client::Frame {
                 header,
-                body: response(id, 1, 0, 4),
-                raw: Vec::new(),
+                body: response(id, 1, 0, 4).into(),
+                raw: smb2::Bytes::new(),
             };
             let (cause, fallback) = copy_frame_response(&frame, id, &chunks).unwrap_err();
             assert_eq!(

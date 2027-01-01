@@ -85,6 +85,7 @@ impl SmbVecFs {
             domain: domain.to_owned(),
             auto_reconnect: options.auto_reconnect(),
             compression: options.compression(),
+            one_frame_small_writes: false,
             require_encryption: false,
             // Custom compounds are bound to the primary connection. Never let
             // the dependency redirect a tree to an untracked DFS connection.

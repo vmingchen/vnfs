@@ -2,7 +2,7 @@
 fn check_method_index(source: &str) {
     let (docs, declaration) = source.split_once("\npub trait ").unwrap();
     let (body, _) = declaration.split_once("\n}").unwrap();
-    let index = docs.split_once("/// # Methods by task\n").unwrap().1;
+    let index = docs.split_once("/// # Methods by task").unwrap().1;
     let mut rows = index
         .lines()
         .take_while(|line| !line.starts_with("/// # "))

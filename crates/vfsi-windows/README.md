@@ -18,11 +18,11 @@ vfsi-windows = { path = "C:/dev/vnfs/crates/vfsi-windows" }
 
 ## Read two files in one batch
 
-Save this as `src/main.rs` and run `cargo run` from your application directory. One call reads the manifest and the source file in input order.
+Run this example in a project with a manifest and a README. One call reads both files in input order.
 
 ```rust
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let paths = ["Cargo.toml", "src/main.rs"];
+    let paths = ["Cargo.toml", "README.md"];
     let files = vfsi_windows::vread(&paths)?;
     for (path, bytes) in paths.iter().zip(files) {
         println!("{path} contains {} bytes", bytes.len());
