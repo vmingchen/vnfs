@@ -252,6 +252,22 @@ pub(crate) use uring::Uring;
 /// concurrent NFS clients in the same process.
 #[cfg(feature = "nfs")]
 pub mod diagnostics {
+    /// Whether a command should emit optional timing and fallback diagnostics.
+    /// Only the exact setting `VNFS_PROFILE=1` enables profiling.
+    pub fn profiling() -> bool {
+        std::env::var_os("VNFS_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    }
+
+    /// With `VNFS_STATS=1`, drain the process-wide counters and report them
+    /// to stderr. Coordinate calls as for [take_and_reset]. Reporting is
+    /// best-effort so it can also be used when dropping a command session.
+    pub fn print_stats() {
+        use std::io::Write;
+        if std::env::var_os("VNFS_STATS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let _ = write!(std::io::stderr().lock(), "{}", take_and_reset());
+        }
+    }
+
     /// Snapshot of process-wide NFS compound and RPC activity.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
