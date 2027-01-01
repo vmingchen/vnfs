@@ -129,6 +129,31 @@ pub struct MountGroups {
 }
 
 impl NfsMount {
+    /// Resolve an existing operand once and return the whole mount and its
+    /// backend path. Unlike [Self::discover_operand], sibling operands can
+    /// share a session at this root. Keep the namespace stable during use.
+    pub fn discover_at_root(
+        path: impl AsRef<Path>,
+        policy: ResolvePath,
+    ) -> IoResult<(Self, PathBuf)> {
+        let (mount, mapped) = Self::map_operand(path.as_ref(), policy, &mut Default::default())?;
+        Ok((mount.into_mount_root()?, mapped))
+    }
+
+    fn map_operand(
+        path: &Path,
+        policy: ResolvePath,
+        table: &mut vfsi_nfs::mount::MountTable,
+    ) -> IoResult<(Self, PathBuf)> {
+        let (base, leaf) = policy.split_operand(path)?;
+        let inner = vfsi_nfs::mount::NfsMount::discover_with_table(&base, table)?;
+        if inner.local_path() != base {
+            return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        let mapped = root_operand(inner.mount_point(), &base, &leaf)?;
+        Ok((Self { inner }, mapped))
+    }
+
     /// Batch a read-only operation on existing paths, once per eligible mount.
     ///
     /// The callback receives a mount root and paths relative to that root
@@ -187,20 +212,7 @@ impl NfsMount {
                 group.paths.push(group.paths[slot].clone());
                 continue;
             }
-            let discovered = policy.split_operand(path).and_then(|(base, leaf)| {
-                let inner = vfsi_nfs::mount::NfsMount::discover_with_table(&base, &mut table)?;
-                if inner.local_path() != base {
-                    return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
-                }
-                let suffix = base
-                    .strip_prefix(inner.mount_point())
-                    .map_err(|_| std::io::Error::from_raw_os_error(libc::EXDEV))?;
-                let mut mapped = Path::new("/").join(suffix);
-                if let Some(name) = leaf.file_name() {
-                    mapped.push(name);
-                }
-                Ok((Self { inner }, mapped))
-            });
+            let discovered = Self::map_operand(path.as_ref(), policy, &mut table);
             match discovered {
                 Err(error) => {
                     seen.insert(operand, Err(result.errors.len()));
@@ -228,6 +240,17 @@ impl NfsMount {
         }
         result
     }
+}
+
+fn root_operand(root: &Path, base: &Path, leaf: &Path) -> IoResult<PathBuf> {
+    let suffix = base
+        .strip_prefix(root)
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EXDEV))?;
+    let mut mapped = Path::new("/").join(suffix);
+    if let Some(name) = leaf.file_name() {
+        mapped.push(name);
+    }
+    Ok(mapped)
 }
 
 #[cfg(test)]
@@ -280,6 +303,21 @@ mod tests {
             let expected = Path::new("/").join(path.strip_prefix(mount.local_path()).unwrap());
             assert_eq!(group.paths(), [expected]);
         }
+    }
+
+    #[test]
+    fn root_operand_keeps_directories_and_file_names() {
+        let map = |base: &str, leaf: &str| {
+            root_operand(Path::new("/mnt"), Path::new(base), Path::new(leaf))
+        };
+        assert_eq!(map("/mnt", "/").unwrap(), Path::new("/"));
+        assert_eq!(map("/mnt/a", "/").unwrap(), Path::new("/a"));
+        assert_eq!(map("/mnt/a", "/b").unwrap(), Path::new("/a/b"));
+        assert_eq!(
+            map("/mnt2", "/").unwrap_err().raw_os_error(),
+            Some(libc::EXDEV)
+        );
+        assert!(NfsMount::discover_at_root("/proc", ResolvePath::Follow).is_err());
     }
 
     #[test]
