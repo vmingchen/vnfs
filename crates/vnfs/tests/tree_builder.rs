@@ -274,6 +274,23 @@ fn empty_tree_and_missing_root_parent_have_explicit_semantics() {
     assert!(!temp.path().join("missing").exists());
 }
 
+fn check_directory_preflight(client: &impl Vfsi, root: &std::path::Path) {
+    let results = client
+        .vmkdir_ops_each(&[
+            vnfs::directory::CreateDirOp::new("/duplicate", 0o777),
+            vnfs::directory::CreateDirOp::new("/duplicate", 0o777),
+        ])
+        .unwrap();
+    assert!(matches!(results.as_slice(), [Ok(()), Err(_)]));
+    assert!(root.join("duplicate").is_dir());
+    assert!(
+        client
+            .vmkdir_ops_each(&[] as &[vfsi_core::CreateDirOp<&str>])
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
     let temp = tempfile::tempdir().unwrap();
@@ -296,25 +313,7 @@ fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
     );
     assert!(temp.path().join("first").is_dir());
     assert!(temp.path().join("last").is_dir());
-    assert!(
-        client
-            .vmkdir_ops_each(&[
-                vnfs::directory::CreateDirOp::new("/duplicate", 0o777),
-                vnfs::directory::CreateDirOp::new("/duplicate", 0o777)
-            ])
-            .map_err(vnfs::error::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), 2).map(|_| ())
-            })
-            .is_err()
-    );
-    assert!(
-        temp.path().join("duplicate").is_dir(),
-        "only the duplicate input is rejected"
-    );
-    client
-        .vmkdir_ops_each(&[] as &[vfsi_core::CreateDirOp<&str>])
-        .unwrap();
+    check_directory_preflight(&client, temp.path());
 }
 
 #[test]
@@ -342,25 +341,7 @@ fn routed_client_supports_the_same_builder_and_directory_preflight() {
             .collect::<Vec<_>>(),
         [b"a".to_vec(), b"b".to_vec()]
     );
-    assert!(
-        client
-            .vmkdir_ops_each(&[
-                vnfs::directory::CreateDirOp::new("/duplicate", 0o777),
-                vnfs::directory::CreateDirOp::new("/duplicate", 0o777)
-            ])
-            .map_err(vnfs::error::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), 2).map(|_| ())
-            })
-            .is_err()
-    );
-    assert!(
-        temp.path().join("duplicate").is_dir(),
-        "only the duplicate input is rejected"
-    );
-    client
-        .vmkdir_ops_each(&[] as &[vfsi_core::CreateDirOp<&str>])
-        .unwrap();
+    check_directory_preflight(&client, temp.path());
     client.remove_tree("/fixture").unwrap();
 }
 
@@ -866,6 +847,29 @@ fn merge_link_conflicts_preserve_existing_referents() {
         std::path::Path::new("missing")
     );
     assert_eq!(fs.read("out/saved").unwrap(), b"old");
+}
+
+#[test]
+fn duplicate_destination_keeps_the_first_hard_link_target() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    let results = fs
+        .build_tree_each_with(
+            "out",
+            [
+                TreeEntry::file("data", b"first"),
+                TreeEntry::dir("data"),
+                TreeEntry::hard_link("alias", "data"),
+            ],
+            TreeOptions::new().with_mode(TreeBuildMode::MergeStrict),
+        )
+        .unwrap();
+    assert!(matches!(results.as_slice(), [Ok(()), Err(_), Ok(())]));
+    let inode = |name| std::fs::metadata(temp.path().join(name)).unwrap().ino();
+    assert_eq!(inode("out/data"), inode("out/alias"));
+    assert_eq!(fs.read("out/alias").unwrap(), b"first");
 }
 
 #[test]

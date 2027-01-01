@@ -5,7 +5,7 @@ use crate::api::{
 use crate::internal::errors::{from_shared, share_op_cause, shared_source, suppress_interrupted};
 use crate::internal::ownership_slots;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
@@ -567,14 +567,14 @@ fn execute<'a, F: Vfsi + ?Sized>(
     let key = |i: usize| keys[i].as_path();
     #[cfg(not(windows))]
     let key = |i: usize| entries[i].path.as_path();
-    let mut names = HashMap::new();
+    let mut names = HashMap::with_capacity(entries.len());
     let mut results = Vec::with_capacity(entries.len());
     for (i, e) in entries.iter().enumerate() {
         let result = e.validate(&budget, fs).and_then(|()| {
-            if names.contains_key(key(i)) {
+            let Entry::Vacant(slot) = names.entry(key(i)) else {
                 return Err(invalid());
-            }
-            names.insert(key(i), i);
+            };
+            slot.insert(i);
             Ok(())
         });
         if result.is_ok()
