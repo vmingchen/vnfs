@@ -996,7 +996,7 @@ impl PosixBackend {
                 |error| {
                     if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
                         && !follow_final
-                        && self.no_follow_path(p).ok().is_some_and(|path| {
+                        && self.no_follow_path(p).is_ok_and(|path| {
                             std::fs::symlink_metadata(path)
                                 .is_ok_and(|metadata| metadata.file_type().is_symlink())
                         })

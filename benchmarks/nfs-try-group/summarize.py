@@ -7,24 +7,33 @@ import sys
 from collections import defaultdict
 
 
-def quantile(values, q):
-    return sorted(values)[math.ceil(q * len(values)) - 1]
+def quantile(sorted_values, q):
+    return sorted_values[math.ceil(q * len(sorted_values)) - 1]
 
 
 def interval(ratios):
     rng = random.Random(63)
     estimates = [statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(2000)]
+    estimates.sort()
     return quantile(estimates, .025), quantile(estimates, .975)
 
 
 groups = defaultdict(lambda: defaultdict(dict))
 for row in csv.DictReader(sys.stdin):
     key = tuple(row[k] for k in ("paths", "missing", "size", "pattern", "seed", "delay_ms"))
-    key += ("state_dir=" + row.get("state_dir", "0"), row.get("mode", "read"), row.get("depth", "1"))
+    mode = row.get("mode", "read")
+    if mode not in ("read", "stat", "type", "size", "full"):
+        raise ValueError("unsupported benchmark mode")
+    if not row["pair"] or int(row["ns"]) <= 0:
+        raise ValueError("expected a sample pair and positive latency")
+    key += ("state_dir=" + row.get("state_dir", "0"), mode, row.get("depth", "1"))
     arm = groups[key][row["arm"]]
     if row["pair"] in arm:
         raise ValueError("duplicate pair")
     arm[row["pair"]] = row
+
+if not groups:
+    raise ValueError("no benchmark samples")
 
 for case, arms in groups.items():
     expected = ("standard", "phased", "group") if case[-2] == "read" else ("standard", "group")
@@ -36,7 +45,7 @@ for case, arms in groups.items():
     pairs = arms["standard"]
     for name in expected:
         rows = arms[name]
-        latencies = [int(r["ns"]) / 1e6 for r in rows.values()]
+        latencies = sorted(int(r["ns"]) / 1e6 for r in rows.values())
         median = statistics.median(latencies)
         p99 = f"{quantile(latencies, .99):.3f}" if len(rows) >= 1000 else "-"
         calls = statistics.median(int(r["calls"]) for r in rows.values())

@@ -1,5 +1,6 @@
 """Run paired whole-file or metadata calls against a private test export, optionally delaying each RPC."""
 import argparse
+import math
 import os
 from pathlib import Path
 import random
@@ -17,11 +18,17 @@ def record(stream):
     data = bytearray()
     while True:
         marker = stream.read(4)
-        if not marker:
+        if not marker and not data:
             return None
+        if len(marker) != 4:
+            raise EOFError("truncated RPC fragment marker")
         size, = struct.unpack("!I", marker)
+        length = size & 0x7fffffff
+        fragment = stream.read(length)
+        if len(fragment) != length:
+            raise EOFError("truncated RPC fragment body")
         data.extend(marker)
-        data.extend(stream.read(size & 0x7fffffff))
+        data.extend(fragment)
         if size >> 31:
             return data
 
@@ -38,7 +45,10 @@ class Relay(socketserver.StreamRequestHandler):
                 while (remaining := deadline - time.monotonic()) > 0:
                     time.sleep(min(remaining, 0.001))
                 peer.sendall(request)
-                self.request.sendall(record(replies))
+                reply = record(replies)
+                if reply is None:
+                    raise EOFError("server closed before RPC reply")
+                self.request.sendall(reply)
 
 
 def run(args, misses, directory):
@@ -101,14 +111,14 @@ if __name__ == "__main__":
     parser.add_argument("--pattern", choices=["random", "first", "last", "alternating"], default="random")
     parser.add_argument("--bin", type=Path, default=Path("target/release"))
     args = parser.parse_args()
-    print("paths,missing,size,pattern,seed,delay_ms,state_dir,pair,arm,ns,calls,ops,request_bytes,client_cpu_ns,server_cpu_ns,tcp_bytes,mode,depth")
-    if args.paths < 1 or args.samples < 1 or args.size < 0 or args.delay < 0:
-        parser.error("positive paths and samples, nonnegative size and delay required")
+    if args.paths < 1 or args.samples < 1 or args.size < 0 or not math.isfinite(args.delay) or args.delay < 0:
+        parser.error("positive paths and samples, nonnegative size and finite nonnegative delay required")
     if any(p < 0 or p > 100 for p in args.percent):
         parser.error("expected percentages between 0 and 100")
     counts = dict.fromkeys(round(args.paths * p / 100) for p in args.percent)
     if args.pattern == "alternating" and any(n * 2 != args.paths for n in counts):
         parser.error("alternating requires even paths and --percent 50")
+    print("paths,missing,size,pattern,seed,delay_ms,state_dir,pair,arm,ns,calls,ops,request_bytes,client_cpu_ns,server_cpu_ns,tcp_bytes,mode,depth")
     for count in counts:
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="vnfs-try-") as tmp:
             export = Path(tmp) / "export"

@@ -64,6 +64,12 @@ pub(crate) fn uncertain_completion(cause: &std::io::Error) -> bool {
             ))
 }
 
+// Path compounds add ranges in caller order, skipping locally rejected
+// inputs. Avoid rescanning the whole wave for each unresolved caller.
+fn path_was_submitted(ranges: &[(usize, usize, usize)], index: usize) -> bool {
+    ranges.binary_search_by_key(&index, |range| range.0).is_ok()
+}
+
 /// Mode for native path writes that create a file without an explicit mode.
 /// Keep this aligned with the fallback path-write OPEN and the Python default.
 const PATH_WRITE_CREATE_MODE: u32 = 0o644;
@@ -3910,7 +3916,7 @@ impl NfsClient {
                     if fatal
                         .as_ref()
                         .is_some_and(|cause| uncertain_completion(cause))
-                        && submitted.iter().any(|&(caller, _, _)| caller == index)
+                        && path_was_submitted(&submitted, index)
                     {
                         OpError::unknown(cause, None)
                     } else if count.is_some() {
@@ -4002,11 +4008,10 @@ impl NfsClient {
                                 fallback_status,
                             ))
                         });
-                    let submitted = wave.submitted.iter().any(|&(caller, _, _)| caller == index);
                     if fatal
                         .as_ref()
                         .is_some_and(|cause| uncertain_completion(cause))
-                        && submitted
+                        && path_was_submitted(&wave.submitted, index)
                     {
                         OpError::unknown(cause, None)
                     } else if data.is_empty() {
@@ -4266,7 +4271,7 @@ impl NfsClient {
                     continue;
                 }
                 self.session.path_owner.seqid = base_seq.wrapping_add(opens_in_chunk as u32);
-                submitted = map.ranges.clone();
+                submitted.clone_from(&map.ranges);
                 dispatched = true;
                 let res = self.call_compound_with_safety(&mut c, RequestSafety::ReadOnly)?;
                 if resource_rejected_before_mutation(&res) {
@@ -5952,6 +5957,18 @@ mod tests {
             assert_eq!(bytes, PATH_WRITE_CREATE_MODE.to_be_bytes());
             let other = descriptor.openflag4_u.how.createhow4_u.createattrs;
             assert_eq!(other.attrmask.bitmap4_len, 0);
+        }
+    }
+
+    #[test]
+    fn path_submission_excludes_local_rejections_and_other_waves() {
+        let ranges = [(2, 1, 4), (4, 4, 7), (5, 7, 10)];
+        assert!(!super::path_was_submitted(&[], 0));
+        for index in 0..7 {
+            assert_eq!(
+                super::path_was_submitted(&ranges, index),
+                matches!(index, 2 | 4 | 5)
+            );
         }
     }
 

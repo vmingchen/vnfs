@@ -1070,7 +1070,7 @@ mod tests {
             std::fs::write(&path, b"original").unwrap();
             std::fs::write(root.0.join("b"), b"borrowed").unwrap();
             let mut backend = PosixBackend::new(
-                root.0.clone(),
+                root.0,
                 PathReadExecutor {
                     batch_size,
                     calls: Default::default(),
@@ -1215,7 +1215,7 @@ mod tests {
             std::fs::write(root.0.join("file"), contents).unwrap();
             let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut backend = PosixBackend::new(
-                root.0.clone(),
+                root.0,
                 PathReadExecutor {
                     batch_size: std::num::NonZeroUsize::new(4),
                     calls: calls.clone(),
@@ -1281,7 +1281,7 @@ mod tests {
             std::fs::write(root.0.join("file"), &expected).unwrap();
             let pointer = Arc::new(AtomicUsize::new(0));
             let mut fs = PosixBackend::new(
-                root.0.clone(),
+                root.0,
                 PathReadExecutor {
                     batch_size: std::num::NonZeroUsize::new(2),
                     calls: Arc::new(Mutex::new(Vec::new())),
@@ -4895,7 +4895,7 @@ mod tests {
             std::fs::write(root.0.join("file"), b"abcd").unwrap();
             let calls = std::sync::Arc::new(AtomicUsize::new(0));
             let mut fs = PosixBackend::new(
-                root.0.clone(),
+                root.0,
                 OutcomeReadExecutor {
                     owned,
                     calls: calls.clone(),
@@ -4997,7 +4997,7 @@ mod tests {
                         std::fs::write(root.0.join("file"), b"abcdef").unwrap();
                         let calls = std::sync::Arc::new(AtomicUsize::new(0));
                         let mut fs = PosixBackend::new(
-                            root.0.clone(),
+                            root.0,
                             CardinalityReadExecutor {
                                 calls: calls.clone(),
                                 adjustment,
@@ -5073,7 +5073,7 @@ mod tests {
                 std::fs::create_dir(&root.0).unwrap();
                 std::fs::write(root.0.join("file"), b"abcd").unwrap();
                 let mut fs = PosixBackend::new(
-                    root.0.clone(),
+                    root.0,
                     OutcomeReadExecutor {
                         owned,
                         calls: Default::default(),
@@ -5199,7 +5199,7 @@ mod tests {
                 std::fs::create_dir(&root.0).unwrap();
                 let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 let mut backend = PosixBackend::new(
-                    root.0.clone(),
+                    root.0,
                     WriteOutcomeExecutor {
                         results,
                         ordered,
