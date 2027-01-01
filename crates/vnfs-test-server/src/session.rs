@@ -610,13 +610,25 @@ impl Sessions {
         let mut id = [0; 16];
         id[..8].copy_from_slice(&args.csa_clientid.to_be_bytes());
         id[8..].copy_from_slice(&serial.to_be_bytes());
-        let slots = offer.ca_maxrequests.min(self.max_slots);
+        // A grouped read can retain OPEN state. Bound the total per-session
+        // reservation while allowing its data to be replayed with that state.
+        let grouped = crate::PROTOCOL.get().is_some_and(|p| p.try_group);
+        let slots =
+            offer
+                .ca_maxrequests
+                .min(self.max_slots)
+                .min(if grouped { 4 } else { u32::MAX });
+        let cache = if grouped {
+            1024 * 1024
+        } else {
+            (SESSION_CACHE_BYTES / slots).max(LARGE_SESSION_SLOT_CACHE_BYTES)
+        };
         let limits = [
             offer.ca_maxrequestsize.min(RECORD_BUDGET),
             offer.ca_maxresponsesize.min(RECORD_BUDGET),
             offer
                 .ca_maxresponsesize_cached
-                .min((SESSION_CACHE_BYTES / slots).max(LARGE_SESSION_SLOT_CACHE_BYTES))
+                .min(cache)
                 .min(offer.ca_maxresponsesize),
             offer.ca_maxoperations.min(256),
         ];

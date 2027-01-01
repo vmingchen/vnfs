@@ -237,11 +237,29 @@ pub fn replace_range(ranges: &mut Vec<Range>, range: Range, acquire: bool) {
     }
 }
 
+// Keep existing wire owners as byte arrays in the ledger. A group owner
+// has a distinct representation even when a client sends the same serial.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum OpenOwner {
+    Wire(Box<[u8]>),
+    Group { group: u64 },
+}
+
+impl OpenOwner {
+    pub fn wire(&self) -> Option<&[u8]> {
+        match self {
+            Self::Wire(bytes) => Some(bytes),
+            Self::Group { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Grant {
     pub client: ClientIdentity,
     pub file: Vec<u8>,
-    pub owner: Vec<u8>,
+    pub owner: OpenOwner,
     pub share: u16,
     pub locks: Vec<(Vec<u8>, Range)>,
 }
@@ -347,6 +365,14 @@ impl Recovery {
                     if !(1..=600).contains(&ledger.lease_seconds) {
                         return Err(io::Error::other("invalid recovery ledger lease"));
                     }
+                    // Private group owners cannot issue CLAIM_PREVIOUS. Exclude
+                    // both compact IDs and older oversized names before computing
+                    // grace and the clients expected to complete reclaim.
+                    ledger.grants.retain(|grant| {
+                        grant.owner.wire().is_some_and(|name| {
+                            name.len() <= nfsv41_sys::NFS4_OPAQUE_LIMIT as usize
+                        })
+                    });
                     for grant in &mut ledger.grants {
                         grant.locks.retain_mut(|(_, range)| {
                             if let Some(normalized) = range.for_backing_lock() {
@@ -481,6 +507,19 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_distinguishes_group_ids_from_existing_wire_owners() {
+        let group = OpenOwner::Group { group: 42 };
+        let encoded = serde_json::to_string(&group).unwrap();
+        assert_eq!(encoded, r#"{"group":42}"#);
+        assert!(serde_json::from_str::<OpenOwner>(&encoded).unwrap() == group);
+        for bytes in ["[]", "[42]", "[0,0,0,0,0,0,0,42]"] {
+            let wire: OpenOwner = serde_json::from_str(bytes).unwrap();
+            assert!(wire != group && wire.wire().is_some());
+            assert_eq!(serde_json::to_string(&wire).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn old_recovery_identity_defaults_to_a_session_client() {

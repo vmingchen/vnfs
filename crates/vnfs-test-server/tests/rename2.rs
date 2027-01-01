@@ -1,57 +1,13 @@
 //! Exercise the real client, XDR codec, session and server on a private loopback export.
-use std::{
-    fs,
-    io::{BufRead, BufReader, ErrorKind},
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-};
+mod common;
+use common::Server;
+use std::{fs, io::ErrorKind};
 use vfsi_nfs::{
     FsClient, NfsVecFs, ScalarExt, Vfsi, VfsiExt,
     api::{Capabilities, RenameMode, TreeBuildMode},
 };
 
-struct Server {
-    child: Child,
-    path: PathBuf,
-    host: String,
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 impl Server {
-    fn start(args: &[&str]) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "vnfs-rename2-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&path).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_vnfs-test-server"))
-            .args(args)
-            .arg(&path)
-            .arg("127.0.0.1:0")
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut server = Self {
-            child,
-            path,
-            host: String::new(),
-        };
-        let mut line = String::new();
-        BufReader::new(server.child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        server.host = line.trim().strip_prefix("LISTEN ").unwrap().to_owned();
-        server
-    }
     fn client(&self) -> FsClient<NfsVecFs> {
         FsClient::new(
             NfsVecFs::builder(&self.host)

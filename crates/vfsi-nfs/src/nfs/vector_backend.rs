@@ -82,6 +82,30 @@ struct CapturedObject {
 }
 
 impl NfsVecFs {
+    fn standard_whole_reads(
+        &mut self,
+        files: &[FileOperand],
+        options: ReadAllOptions,
+    ) -> vfsi_core::EachResult<Vec<u8>> {
+        let per = self.nfs.read_per_op_bytes();
+        let compound_budget = if self.nfs.max_response_bytes > 0 {
+            self.nfs.read_compound_bytes().saturating_sub(128)
+        } else {
+            per * 4
+        };
+        let max_window = per * (compound_budget / per).max(1);
+        // Recovery belongs to each read wave, never to the accumulated file
+        // vector: completed chunks and successful siblings must not be replayed.
+        vfsi_sync::backend::helpers::read_all_pinned_paths(
+            self,
+            files,
+            options,
+            |pending, remaining| {
+                bounded_read_allv_batch(pending, remaining, compound_budget, max_window)
+            },
+        )
+    }
+
     /// Raw cache attachments lack the decorator's mutation guards. Resolve
     /// against the entire batch, including partial and uncertain outcomes.
     pub(super) fn with_raw_path_batch<T>(
@@ -1354,23 +1378,44 @@ impl VectorBackend for NfsVecFs {
         files: &[FileOperand],
         options: ReadAllOptions,
     ) -> vfsi_core::EachResult<Vec<u8>> {
-        let per = self.nfs.read_per_op_bytes();
-        let compound_budget = if self.nfs.max_response_bytes > 0 {
-            self.nfs.read_compound_bytes().saturating_sub(128)
-        } else {
-            per * 4
-        };
-        let max_window = per * (compound_budget / per).max(1);
-        // Recovery belongs to each read wave, never to the accumulated file
-        // vector: completed chunks and successful siblings must not be replayed.
-        vfsi_sync::backend::helpers::read_all_pinned_paths(
-            self,
-            files,
-            options,
-            |pending, remaining| {
-                bounded_read_allv_batch(pending, remaining, compound_budget, max_window)
-            },
-        )
+        if self.connection.try_group && self.merged_mode == MergedIoMode::Full {
+            let paths = files
+                .iter()
+                .map(|file| {
+                    let path = self.regular_io_path(file).ok()?;
+                    let path = path.strip_prefix("/").unwrap_or(&path);
+                    (!path.as_os_str().is_empty()
+                        && path.components().count() <= 29
+                        && path_bytes(path).len() <= 4096)
+                        .then(|| path.to_owned())
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(paths) = paths {
+                let (mut rows, remaining) = self.read_with_recovery(|fs| {
+                    // An earlier fallback may still own a public descriptor.
+                    fs.drain_deferred_descriptor_closes()?;
+                    fs.nfs.try_read_files(&paths, options.max_total_bytes())
+                })?;
+                let fallback: Vec<_> = files
+                    .iter()
+                    .zip(&rows)
+                    .filter(|(_, slot)| slot.is_none())
+                    .map(|(file, _)| file.clone())
+                    .collect();
+                if !fallback.is_empty() {
+                    let results = self
+                        .standard_whole_reads(&fallback, options.with_max_total_bytes(remaining));
+                    let resolved = vfsi_core::internal::vec_result_slots(results, fallback.len());
+                    for (slot, result) in
+                        rows.iter_mut().filter(|slot| slot.is_none()).zip(resolved)
+                    {
+                        *slot = Some(result);
+                    }
+                }
+                return Ok(rows.into_iter().flatten().collect());
+            }
+        }
+        self.standard_whole_reads(files, options)
     }
 
     #[cfg(feature = "test-faults")]

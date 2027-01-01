@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::callback::{CallbackDelivery, Route};
 use crate::locking::{
-    ClientIdentity, DelegationGrant, Grant, LayoutGrant, Range, Recovery, StateKey,
+    ClientIdentity, DelegationGrant, Grant, LayoutGrant, OpenOwner, Range, Recovery, StateKey,
     backing_conflict, check_state_sequence, query_backing_lock, replace_range, set_backing_lock,
     wake_lock_notifier,
 };
@@ -202,7 +202,7 @@ pub enum DirectoryHandles {
 
 pub struct OpenFile {
     client: u64,
-    pub owner: Box<[u8]>,
+    pub owner: OpenOwner,
     handle: Handle,
     pub sequence: u32,
     shares: u16,
@@ -785,7 +785,7 @@ impl Export {
             if self
                 .legacy_confirmed
                 .get(&open.client)
-                .is_some_and(|owners| !owners.contains(open.owner.as_ref()))
+                .is_some_and(|owners| open.owner.wire().is_none_or(|name| !owners.contains(name)))
             {
                 continue;
             }
@@ -805,7 +805,7 @@ impl Export {
             grants.push(Grant {
                 client: client.clone(),
                 file: file.to_vec(),
-                owner: open.owner.to_vec(),
+                owner: open.owner.clone(),
                 share: open.shares,
                 locks,
             });
@@ -869,7 +869,7 @@ impl Export {
                 let previous = Share::combined(grant.share);
                 grant.client == *identity
                     && grant.file == file
-                    && grant.owner == owner
+                    && grant.owner.wire() == Some(owner)
                     && (previous.access, previous.deny) == (share.access, share.deny)
             })
             .ok_or(nfsstat4_NFS4ERR_RECLAIM_BAD)?;
@@ -1853,6 +1853,17 @@ impl Export {
         Ok(())
     }
 
+    pub fn client_open_limit_reached(&self, client: u64) -> bool {
+        let limit = self.max_open_states_per_client as usize;
+        limit != 0
+            && self
+                .opens
+                .values()
+                .filter(|state| state.client == client)
+                .count()
+                >= limit
+    }
+
     pub fn ensure_open_capacity(&self) -> IoResult<()> {
         if self.opens.len() >= MAX_HANDLES || self.open_counter == u32::MAX {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
@@ -1863,7 +1874,7 @@ impl Export {
     pub fn register_open(
         &mut self,
         client: u64,
-        owner: &[u8],
+        owner: OpenOwner,
         handle: Handle,
         share: Share,
         file: File,
@@ -1874,7 +1885,7 @@ impl Export {
         let read = (share.access & 1 != 0).then(|| Arc::clone(&file));
         let write = (share.access & 2 != 0).then_some(file);
         let existing = self.opens_for(handle).find_map(|(key, state)| {
-            (state.client == client && state.owner.as_ref() == owner).then_some(key)
+            (state.client == client && state.owner == owner).then_some(key)
         });
         if let Some(key) = existing {
             let state = self.opens.get_mut(&key).unwrap();
@@ -1889,15 +1900,7 @@ impl Export {
             return Ok((key, state.sequence));
         }
 
-        let limit = self.max_open_states_per_client as usize;
-        if limit != 0
-            && self
-                .opens
-                .values()
-                .filter(|state| state.client == client)
-                .count()
-                >= limit
-        {
+        if self.client_open_limit_reached(client) {
             return Err(nfsstat4_NFS4ERR_IO);
         }
 
@@ -1911,7 +1914,7 @@ impl Export {
             key,
             OpenFile {
                 client,
-                owner: owner.into(),
+                owner,
                 handle,
                 sequence: 1,
                 shares,
@@ -2426,7 +2429,7 @@ impl Export {
                 .find(|grant| {
                     grant.client == *identity
                         && grant.file == file
-                        && grant.owner == open_owner.as_ref()
+                        && grant.owner == *open_owner
                         && grant
                             .locks
                             .iter()
@@ -2549,7 +2552,10 @@ impl Export {
         if owners.len() >= MAX_HANDLES {
             return Err(nfsstat4_NFS4ERR_RESOURCE);
         }
-        if !owners.insert(state.owner.clone()) {
+        let OpenOwner::Wire(name) = &state.owner else {
+            return Err(nfsstat4_NFS4ERR_BAD_STATEID);
+        };
+        if !owners.insert(name.clone()) {
             return Err(nfsstat4_NFS4ERR_BAD_STATEID);
         }
         state.sequence = state.sequence.wrapping_add(1).max(1);
@@ -3731,7 +3737,14 @@ pub(crate) mod tests {
         let register = |export: &mut Export, client, share: Share| {
             let fd = export.open_data(file, true, false).unwrap();
             export
-                .register_open(client, b"owner", file, share, fd, None)
+                .register_open(
+                    client,
+                    OpenOwner::Wire(b"owner".as_slice().into()),
+                    file,
+                    share,
+                    fd,
+                    None,
+                )
                 .unwrap()
         };
         let (first, _) = register(&mut export, 1, read);
@@ -3797,7 +3810,7 @@ pub(crate) mod tests {
         export
             .register_open(
                 42,
-                b"owner",
+                OpenOwner::Wire(b"owner".as_slice().into()),
                 handle,
                 Share { access: 1, deny: 0 },
                 opened,

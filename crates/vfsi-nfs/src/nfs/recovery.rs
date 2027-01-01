@@ -175,6 +175,7 @@ impl NfsVecFs {
             authentication: options.authentication,
             client_owner: options.client_owner.map(Vec::into_boxed_slice),
             rename2: options.flags.rename2(),
+            try_group: options.flags.try_group(),
             pin_server_owner: options.flags.pin_server_owner(),
             client_verifier: make_verifier(),
         };
@@ -225,6 +226,16 @@ impl NfsVecFs {
         }
         .map_err(vfsi_core::internal::errors::from_rpc)?;
         client.set_telemetry(connection.telemetry.clone());
+        if connection.try_group
+            && !client
+                .probe_try_group()
+                .map_err(vfsi_core::internal::errors::from_rpc)?
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "server does not support experimental NFSv4.2 TRY_GROUP",
+            ));
+        }
         if connection.rename2
             && !client
                 .probe_rename2()

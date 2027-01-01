@@ -1,4 +1,5 @@
 pub(crate) mod inter_copy;
+pub(crate) mod try_group;
 use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata};
 use std::io;
@@ -10,7 +11,7 @@ use std::sync::{Arc, RwLock, RwLockWriteGuard};
 use nfsv41_sys::*;
 
 use crate::callback::Route;
-use crate::locking::{Range, StateKey, check_state_sequence};
+use crate::locking::{OpenOwner, Range, StateKey, check_state_sequence};
 use crate::offload::{self, CopyRange, Pending};
 use crate::recall::{Callback, Getattr, Recall};
 use crate::referral;
@@ -1422,6 +1423,9 @@ pub(crate) fn status(error: io::Error) -> nfsstat4 {
 
 #[derive(Default)]
 pub struct Current {
+    group_owner: Option<u64>,
+    retained_group_open: bool,
+    pub pending_group_recovery: bool,
     pub peer: Option<std::net::IpAddr>,
     pub foreign: Option<inter_copy::ForeignSource>,
     pub after_lookup: bool,
@@ -1618,7 +1622,12 @@ impl Current {
         let state = export
             .state_file(client, handle, key)
             .ok_or(nfsstat4_NFS4ERR_BAD_STATEID)?;
-        if self.minor == 0 && !export.legacy_open_confirmed(client, &state.owner) {
+        if self.minor == 0
+            && !state
+                .owner
+                .wire()
+                .is_some_and(|name| export.legacy_open_confirmed(client, name))
+        {
             return Err(nfsstat4_NFS4ERR_BAD_STATEID);
         }
         if self.minor == 0 || sequence != 0 {
@@ -2828,8 +2837,12 @@ pub unsafe fn execute(
                 if !reclaim {
                     export.check_share(target, share)?;
                 }
+                let identity = match current.group_owner {
+                    Some(group) => OpenOwner::Group { group },
+                    None => OpenOwner::Wire(owner.into()),
+                };
                 let (key, mut sequence) =
-                    export.register_open(client, owner, target, share, file, reclaim_history)?;
+                    export.register_open(client, identity, target, share, file, reclaim_history)?;
                 let mut flags = OPEN4_RESULT_LOCKTYPE_POSIX;
                 if current.minor == 0 && !export.legacy_open_confirmed(client, owner) {
                     if reclaim {
@@ -2948,9 +2961,11 @@ pub unsafe fn execute(
             nfs_opnum4_NFS4_OP_CLOSE => {
                 let handle = state_operation_handle(current, export, op.argop)?;
                 let state = op.nfs_argop4_u.opclose.open_stateid;
-                current.open_file_at(export, client, handle, state)?;
+                let open = current.open_file_at(export, client, handle, state)?;
+                let grouped = matches!(open.owner, OpenOwner::Group { .. });
                 let (key, sequence) = current.state_key(state)?;
                 export.close_state(handle, key)?;
+                current.pending_group_recovery |= grouped;
                 current.state = None;
                 if current.minor == 0 {
                     encode_stateid(out, key, sequence.wrapping_add(1).max(1));

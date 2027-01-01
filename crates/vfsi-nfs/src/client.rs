@@ -20,6 +20,7 @@ use crate::planner::{
 use crate::session::Session;
 use vfsi_core::{RpcError, RpcResult};
 mod completion;
+mod try_group;
 pub(crate) use completion::finish_slots;
 mod io_progress;
 mod open;

@@ -65,6 +65,7 @@ pub struct Session {
     /// Maximum size of a compound reply (bounds total READ data per
     /// compound, since READ payloads travel in the reply).
     pub max_responsesize: usize,
+    pub(crate) max_cached_reply: usize,
     pub max_operations: usize,
     // Linux nfsd can encode corrupt payloads when a COMPOUND has multiple READs.
     linux_nfsd: bool,
@@ -164,6 +165,7 @@ impl Session {
             owns_clientid: false,
             poisoned: None,
             max_requestsize: 4 * 1024 * 1024,
+            max_cached_reply: 0,
             max_responsesize: 4 * 1024 * 1024,
             max_operations: 256,
             linux_nfsd: false,
@@ -277,6 +279,7 @@ impl Session {
         let fore = &ok.csr_fore_chan_attrs;
         validate_fore_channel(fore)?;
         self.max_requestsize = fore.ca_maxrequestsize as usize;
+        self.max_cached_reply = fore.ca_maxresponsesize_cached as usize;
         self.max_responsesize = fore.ca_maxresponsesize as usize;
         self.max_operations = fore.ca_maxoperations as usize;
         Ok(())

@@ -41,6 +41,7 @@ const ALL_MINOR_VERSIONS: u8 = 0b111;
 struct ProtocolConfig {
     minor_versions: u8,
     rename2: bool,
+    try_group: bool,
     enforce_utf8_validation: bool,
 }
 static EXPORT: OnceLock<RwLock<export::Export>> = OnceLock::new();
@@ -143,6 +144,9 @@ fn sessions_and_reap() -> std::sync::MutexGuard<'static, session::Sessions> {
 }
 
 fn illegal_operation(op: nfs_opnum4, minor: u32, rename2: bool) -> bool {
+    if op == nfs_opnum4_NFS4_OP_TRY_GROUP {
+        return minor != 2 || !PROTOCOL.get().is_some_and(|p| p.try_group);
+    }
     if op == nfs_opnum4_NFS4_OP_RENAME2 {
         return minor != 2 || !rename2;
     }
@@ -1073,6 +1077,20 @@ unsafe fn sequence_compound(
                 let mut destroyed_session = false;
                 let mut body = operations::Words::default();
                 for (position, op) in ops.iter().enumerate().skip(1) {
+                    // Group opens and PUTFH/CLOSE waves hold the export write
+                    // lock throughout. Persist their net change before any
+                    // other operation can release the lock or expose state.
+                    if current.pending_group_recovery
+                        && !matches!(
+                            op.argop,
+                            nfs_opnum4_NFS4_OP_TRY_GROUP
+                                | nfs_opnum4_NFS4_OP_PUTFH
+                                | nfs_opnum4_NFS4_OP_CLOSE
+                        )
+                    {
+                        save_recovery_or_stop(exclusive.as_deref_mut().unwrap());
+                        current.pending_group_recovery = false;
+                    }
                     // Keep a pending barrier only across handle navigation
                     // and exclusive creates. COPY and session operations can
                     // drop the export lock. Other OPENs can truncate files.
@@ -1151,7 +1169,22 @@ unsafe fn sequence_compound(
                         args.minorversion,
                         PROTOCOL.get().unwrap().rename2,
                     );
+                    let mut minimum_tail = reserve;
                     let minimum_body = match op.argop {
+                        nfs_opnum4_NFS4_OP_TRY_GROUP
+                            if !illegal
+                                && !at_operation_limit
+                                && ops[position - 1].argop != nfs_opnum4_NFS4_OP_TRY_GROUP =>
+                        {
+                            // The run includes all subsequent group headers. Only
+                            // reserve an error result for the op after the run.
+                            let (bytes, groups) =
+                                operations::try_group::run_bytes(&prefix[position - 1..]);
+                            minimum_tail = ops
+                                .get(position + groups)
+                                .map_or(0, |next| error_result_size(next.argop));
+                            Some(bytes)
+                        }
                         // A delegation reclaim uses the claim discriminant even
                         // when the client sets no WANT bits in share_access.
                         nfs_opnum4_NFS4_OP_OPEN
@@ -1249,6 +1282,9 @@ unsafe fn sequence_compound(
                     };
                     let result = if illegal {
                         Err(nfsstat4_NFS4ERR_OP_ILLEGAL)
+                    } else if op.argop == nfs_opnum4_NFS4_OP_TRY_GROUP && sequence.sa_cachethis == 0
+                    {
+                        Err(nfsstat4_NFS4ERR_INVAL)
                     } else if at_operation_limit {
                         Err(nfsstat4_NFS4ERR_TOO_MANY_OPS)
                     } else if wrong_security
@@ -1264,7 +1300,7 @@ unsafe fn sequence_compound(
                     } else if op.argop == nfs_opnum4_NFS4_OP_BIND_CONN_TO_SESSION {
                         Err(nfsstat4_NFS4ERR_NOT_ONLY_OP)
                     } else if let Some(error) =
-                        minimum_body.and_then(|body| oversized(body, reserve))
+                        minimum_body.and_then(|body| oversized(body, minimum_tail))
                     {
                         Err(error)
                     } else {
@@ -1374,6 +1410,16 @@ unsafe fn sequence_compound(
                                 &mut body,
                                 client,
                             )
+                        } else if op.argop == nfs_opnum4_NFS4_OP_TRY_GROUP {
+                            operations::try_group::execute_group(
+                                op.nfs_argop4_u.optry_group,
+                                exclusive.as_deref_mut().unwrap(),
+                                &mut current,
+                                output,
+                                // The group budget includes the READ header.
+                                limit.saturating_sub(fixed + reserve),
+                                client,
+                            )
                         } else if let Some(export) = shared.as_deref() {
                             operations::execute_shared(
                                 op,
@@ -1394,7 +1440,10 @@ unsafe fn sequence_compound(
                             )
                         }
                     };
-                    if result.is_ok() && operations::changes_recovery(op.argop) {
+                    if result.is_ok()
+                        && !current.pending_group_recovery
+                        && operations::changes_recovery(op.argop)
+                    {
                         save_recovery_or_stop(exclusive.as_deref_mut().unwrap());
                     }
                     count += 1;
@@ -1441,6 +1490,9 @@ unsafe fn sequence_compound(
                     }
                 }
                 // Also flush the successful prefix after a later operation fails.
+                if current.pending_group_recovery {
+                    save_recovery_or_stop(exclusive.as_deref_mut().unwrap());
+                }
                 finish_creates_or_stop(&mut current);
                 response.0[count_offset..count_offset + 4].copy_from_slice(&count.to_be_bytes());
                 response.0[..4].copy_from_slice(&final_status.to_be_bytes());
@@ -1626,6 +1678,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut max_open_states_per_client = 0;
     let mut max_client_ids = 0;
     let mut rename2 = false;
+    let mut try_group = false;
     let mut enforce_utf8_validation = false;
     let mut link_support = true;
     let mut symlink_support = true;
@@ -1648,7 +1701,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let root = loop {
         let arg = args
             .next()
-            .ok_or("usage: vnfs-test-server [--rw] [--rename2] [--metadata-only] [--delegations|--read-delegations] [--pnfs] [--posix-acl] [--referrals] [--cross-mounts] [--no-blocking-locks] [--no-copy-offload] [--listen-stdin] [--copy-peer ADDRESS] [--max-copy-workers N] [--short-copy BYTES] [--max-read BYTES] [--max-write BYTES] [--force-sync-writes] [--max-read-offset BYTES] [--max-write-offset BYTES] [--filesystem-id MAJOR.MINOR] [--max-open-states-per-client N] [--max-client-ids N] [--enforce-utf8-validation] [--no-link-support] [--no-symlink-support] [--no-set-client-time] [--umask OCTAL] [--readdir-verifier boot|change|none] [--readdir-reply-bytes N] [--readdir-max-entries N] [--attribute-cache-seconds N] [--slots N] [--minor-versions 0,1,2] [--lease-seconds N] [--grace-seconds N] [--state-dir DIRECTORY] [--rpcbind] [--sec-type sys|none|sys,none] [--gss SERVICE] [--gss-protection krb5|krb5i|krb5p] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
+            .ok_or("usage: vnfs-test-server [--rw] [--rename2] [--try-group] [--metadata-only] [--delegations|--read-delegations] [--pnfs] [--posix-acl] [--referrals] [--cross-mounts] [--no-blocking-locks] [--no-copy-offload] [--listen-stdin] [--copy-peer ADDRESS] [--max-copy-workers N] [--short-copy BYTES] [--max-read BYTES] [--max-write BYTES] [--force-sync-writes] [--max-read-offset BYTES] [--max-write-offset BYTES] [--filesystem-id MAJOR.MINOR] [--max-open-states-per-client N] [--max-client-ids N] [--enforce-utf8-validation] [--no-link-support] [--no-symlink-support] [--no-set-client-time] [--umask OCTAL] [--readdir-verifier boot|change|none] [--readdir-reply-bytes N] [--readdir-max-entries N] [--attribute-cache-seconds N] [--slots N] [--minor-versions 0,1,2] [--lease-seconds N] [--grace-seconds N] [--state-dir DIRECTORY] [--rpcbind] [--sec-type sys|none|sys,none] [--gss SERVICE] [--gss-protection krb5|krb5i|krb5p] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
         if arg == "--rw" {
             writable = true;
         } else if arg == "--metadata-only" {
@@ -1748,6 +1801,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("--max-client-ids requires an unsigned 32-bit count")?;
         } else if arg == "--rename2" {
             rename2 = true;
+        } else if arg == "--try-group" {
+            try_group = true;
         } else if arg == "--enforce-utf8-validation" {
             enforce_utf8_validation = true;
         } else if arg == "--no-link-support" {
@@ -1916,6 +1971,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     PROTOCOL
         .set(ProtocolConfig {
             rename2,
+            try_group,
             minor_versions,
             enforce_utf8_validation,
         })

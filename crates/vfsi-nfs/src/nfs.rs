@@ -82,6 +82,7 @@ struct ConnectionConfig {
     authentication: NfsAuth,
     client_owner: Option<Box<[u8]>>,
     rename2: bool,
+    try_group: bool,
     pin_server_owner: bool,
     /// Stable for the lifetime of this client, including reconnects. A
     /// changed verifier tells an NFS server that the client rebooted.
@@ -95,7 +96,8 @@ struct ConnectFlags {
     auto_reconnect: bool,
     pin_server_owner: bool,
     rename2: bool,
-    #[bits(5)]
+    try_group: bool,
+    #[bits(4)]
     _reserved: u8,
 }
 
@@ -154,6 +156,12 @@ impl NfsConnectOptions {
             ));
         }
         Ok(())
+    }
+
+    /// Require experimental TRY_GROUP for independent whole-file reads on a trusted v4.2 peer.
+    pub fn with_experimental_try_group(mut self, enabled: bool) -> Self {
+        self.flags.set_try_group(enabled);
+        self
     }
 
     /// Require the private vNFS opcode 128 extension on NFSv4.2. Only use
@@ -267,6 +275,12 @@ impl NfsClientBuilder {
 
     pub fn recovery_policy(mut self, policy: NfsRecoveryPolicy) -> Self {
         self.options.recovery_policy = policy;
+        self
+    }
+
+    /// Require private TRY_GROUP v1 (129). Only use with explicitly configured peers.
+    pub fn experimental_try_group(mut self, enabled: bool) -> Self {
+        self.options = self.options.with_experimental_try_group(enabled);
         self
     }
 

@@ -116,3 +116,52 @@ fn copy_notify_success_uses_rfc_netloc_numbers_and_array() {
         assert_eq!(support::encode_res(&mut reply), expected);
     }
 }
+
+#[test]
+fn try_group_wire_prefixes_and_inner_failure() {
+    let request = [
+        0u32, 2, 1, 129, 0x564e0101, 3, 0xaabbcc00, 1, 0x61000000, 4096,
+    ];
+    let reply = [0u32, 0, 1, 129, 0, 0x564e0101, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+    unsafe {
+        for (words, is_request) in [(&request[..], true), (&reply[..], false)] {
+            let golden: Vec<_> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            for length in 0..=golden.len() {
+                let mut wire = golden.clone();
+                let mut xdr: XDR = std::mem::zeroed();
+                xdrmem_ncreate(
+                    &mut xdr,
+                    wire.as_mut_ptr().cast(),
+                    length as u32,
+                    xdr_op_XDR_DECODE,
+                );
+                let decoded = if is_request {
+                    let mut args: COMPOUND4args = std::mem::zeroed();
+                    let ok = xdr_wrap_COMPOUND4args(&mut xdr, &mut args);
+                    if ok {
+                        assert_eq!(
+                            (*args.argarray.argarray_val).nfs_argop4_u.optry_group.count,
+                            4096
+                        );
+                        assert_eq!(support::encode_compound(&mut args), golden);
+                    }
+                    xdr_wrap_COMPOUND4args(&raw mut xdr_free_null_stream, &mut args);
+                    ok
+                } else {
+                    let mut res: COMPOUND4res = std::mem::zeroed();
+                    let ok = xdr_wrap_COMPOUND4res(&mut xdr, &mut res);
+                    if ok {
+                        assert_eq!(
+                            (*res.resarray.resarray_val).nfs_resop4_u.optry_group.inner,
+                            nfsstat4_NFS4ERR_NOENT
+                        );
+                        assert_eq!(support::encode_res(&mut res), golden);
+                    }
+                    xdr_wrap_COMPOUND4res(&raw mut xdr_free_null_stream, &mut res);
+                    ok
+                };
+                assert_eq!(decoded, length == golden.len(), "prefix {length}");
+            }
+        }
+    }
+}

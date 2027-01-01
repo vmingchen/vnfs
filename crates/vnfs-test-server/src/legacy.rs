@@ -87,7 +87,8 @@ impl Owners {
         let key = state_key(id);
         let owner = export
             .state_file(client, handle, key)
-            .map(|file| Owner::Open(file.owner.clone()))
+            .and_then(|file| file.owner.wire())
+            .map(|name| Owner::Open(name.into()))
             .or_else(|| {
                 // A retransmitted CLOSE can refer to an already closed state.
                 self.replies.iter().find_map(|(owner, reply)| {

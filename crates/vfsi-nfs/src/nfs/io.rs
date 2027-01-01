@@ -1876,7 +1876,7 @@ impl NfsVecFs {
 
     // The namespace root is always a directory. For other paths, check
     // the original spelling because the server path has lost its suffix.
-    fn regular_io_path(&self, file: &FileOperand) -> IoResult<PathBuf> {
+    pub(super) fn regular_io_path(&self, file: &FileOperand) -> IoResult<PathBuf> {
         let path = self.server_vf_path(file)?;
         if path == self.connection.root {
             return Err(std::io::Error::from_raw_os_error(libc::EISDIR));

@@ -500,9 +500,48 @@ impl fmt::Display for MalformedReply {
     }
 }
 
+/// Reserve space for a full handle and status even on an all-hit wave.
+pub(crate) fn try_group_window(
+    pending: usize,
+    max_ops: usize,
+    reply: usize,
+    per_read: usize,
+    remaining: usize,
+) -> (usize, u32) {
+    const OVERHEAD: usize = 184;
+    let capacity = pending
+        .min(max_ops.saturating_sub(1))
+        .min((reply / (4096 + OVERHEAD)).max(1))
+        .min(remaining.max(1));
+    let window = (reply / capacity.max(1)).saturating_sub(OVERHEAD) & !3;
+    let count = window
+        .min(per_read)
+        .min((remaining / capacity.max(1)).max(1));
+    (if count == 0 { 0 } else { capacity }, count as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_group_reserves_replay_space_and_sequence() {
+        for pending in [1, 8, 128, 512] {
+            for reply in [0, 183, 188, 4096, 1048320] {
+                for remaining in [0, 1, 3, 65536, usize::MAX] {
+                    let (n, window) = try_group_window(pending, 256, reply, 65536, remaining);
+                    assert!(n <= pending && n < 256);
+                    assert!(n * (184 + (window as usize).next_multiple_of(4)) <= reply);
+                    assert!(n * window as usize <= remaining.max(1));
+                }
+            }
+        }
+        assert_eq!(
+            try_group_window(128, 256, 1048320, 65536, usize::MAX).0,
+            128
+        );
+        assert_eq!(try_group_window(128, 8, 1048320, 65536, usize::MAX).0, 7);
+    }
 
     #[derive(Debug)]
     struct MockReply {

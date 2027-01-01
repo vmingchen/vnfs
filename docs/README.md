@@ -14,6 +14,7 @@ Start with the [Rust crate README](../crates/vnfs/README.md), its
 | [Python on SMB](../adapters/vsmbfs/README.md) | Read batches with fsspec or use the [direct client](../adapters/vsmb/README.md). |
 | [C SDK](../bindings/c/README.md) | Build the SDK, use the ABI and keep the library optional at runtime. |
 | [NFS protocol extensions](NFS_EXTENSIONS.md) | Private opcodes, opt-in, wire formats and interoperability limits |
+| [TRY_GROUP proposal](nfs-try-group.md) | Independent NFS reads, test server design and benchmark plan |
 | [Rust API architecture](RUST_API.md) | `Vfsi`/`VfsiExt`, object-reference mappings, ownership, errors, recovery, and resource budgets. |
 | [Backend implementation](BACKENDS.md) | Native execution traits, adapter responsibilities, and fault-testing requirements. |
 | [Project organization](PROJECT_ORGANIZATION.md) | Package/repository ownership, platform boundaries, port registration, and publication policy. |

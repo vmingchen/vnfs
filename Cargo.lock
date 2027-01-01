@@ -2345,8 +2345,10 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "vfsi-core",
  "vfsi-nfs",
  "vfsi-posix",
+ "vfsi-sync",
 ]
 
 [[package]]

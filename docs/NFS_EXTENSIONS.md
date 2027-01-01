@@ -8,6 +8,7 @@ Keep the server options off on endpoints shared with unrelated clients.
 | Operation | Decimal opcode | Protocol | Server option | Client builder |
 | --- | ---: | --- | --- | --- |
 | [RENAME2 v1](#rename2-v1) | 128 | NFSv4.2 | `--rename2` | `experimental_rename2(true)` |
+| [TRY_GROUP v1](#try_group-v1) | 129 | NFSv4.2 | `--try-group` | `experimental_try_group(true)` |
 
 For future extensions, record the wire version, activation and detection
 rules, XDR layout, failure and replay behavior, and interoperability tests
@@ -143,3 +144,130 @@ Run `cargo test -p vnfs-test-server --test rename2` for loopback client
 and tree publication tests. The Linux `scripts/test-vnfs-server.sh replay`
 suite also drops an exchange reply, replays the same request and checks
 invalid wire arguments.
+
+## TRY_GROUP v1
+
+Read optional files without checking their existence first. A missing path
+produces a per-input error and later groups still execute. Start the test
+server with a disposable export, optionally read-only (the default).
+
+```sh
+export_dir=$(mktemp -d /tmp/vnfs-example.XXXXXX)
+printf A > "$export_dir/a"
+printf C > "$export_dir/c"
+cargo run -p vnfs-test-server -- --try-group "$export_dir" 127.0.0.1:12049
+```
+
+```rust
+use vnfs::{VfsiExt, nfs::Nfs};
+
+fn main() -> std::io::Result<()> {
+    let fs = Nfs::builder("127.0.0.1:12049")
+        .experimental_try_group(true)
+        .connect()?;
+    let rows = fs.vread_each(&["a", "missing", "c"])?;
+    assert_eq!(rows[0].as_ref().unwrap(), b"A");
+    assert_eq!(rows[1].as_ref().unwrap_err().cause().kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(rows[2].as_ref().unwrap(), b"C");
+    Ok(())
+}
+```
+
+The standalone `NfsVecFs` builder accepts the same option. The fast path
+handles whole-file reads in full merged mode. Ranges, descriptors, explicit
+phased mode and ineligible path batches use the ordinary implementation.
+Symlinks that require resolution go through the existing resolver. The
+strict `vread` API still reports failure. Inputs share the usual byte limit.
+Concurrent namespace changes can affect which object OPEN selects. After
+OPEN, all chunks come from that object. Contents can change during a read.
+
+### Wire format
+
+The request and result both use opcode 129. V1 compresses a fixed sequence
+into one operation. A one-based step number and inner status represent the
+executed prefix. All prior steps succeeded. There is no arbitrary operation
+array, recursive dispatch, mutation or user-selected stateid.
+
+```xdr
+struct TRY_GROUP4args {
+    uint32_t version;        /* 0x564e0101 */
+    nfs_fh4 root;
+    opaque path<4096>;
+    count4 count;
+};
+struct TRY_GROUP4resok {
+    uint32_t version;
+    uint32_t step;
+    nfsstat4 inner;
+    nfsstat4 cleanup;
+    nfs_fh4 retained;
+    stateid4 state;
+    READ4resok read;
+};
+union TRY_GROUP4res switch (nfsstat4 status) {
+case NFS4_OK: TRY_GROUP4resok result;
+default: void;
+};
+```
+
+On each connection, including reconnects, the opted-in client requires
+minor 2 and sends a cached SEQUENCE and an empty group (both buffers empty,
+count zero). Only a successful version echo with every other field zero
+confirms support. The test server returns OP_ILLEGAL when disabled or on
+minor 1. An unknown version returns NOTSUPP. Negotiation fails closed.
+
+A data group requires a positive count and a relative slash-separated path
+of 1–29 nonempty components excluding dot, dot-dot and NUL. Each group gets
+fresh filehandle and stateid context. The sequence is PUTFH(root), one
+LOOKUP per parent, read-only OPEN of the leaf without create, READ at
+offset zero, then close on EOF or retain for continuation. At most 32 steps
+execute. A successful single-component path ends at step 4. A missing leaf
+ends at step 2 with inner NOENT. A failed READ still runs cleanup. The
+primary error stays in inner and a separate close error goes in cleanup.
+A failure before or during READ carries empty data, zero EOF, no handle
+and zero state. If only the inline CLOSE fails, inner and cleanup carry
+its status. The confirmed bytes and EOF remain available as read progress
+and count against the shared byte limit. Completed reads clear handle and
+state. A short non-EOF reply supplies the exact handle and stateid for
+ordinary batched READ and CLOSE operations. Distinct temporary owners
+isolate aliases. No group changes the outer current or saved handle.
+
+If earlier groups retain enough opens to reach the per-client limit, the
+server returns outer NFS4ERR_RESOURCE before resolving the next path.
+The client finishes the retained reads, closes their states and resumes
+at the rejected group. Before opening more files, it drains deferred closes
+from both retained groups and ordinary descriptors, including symlink fallbacks.
+Continuation waves limit both read size and the number of files to the
+remaining byte budget. Once it is exhausted, the client probes one file at
+a time with a one-byte READ to distinguish EOF from an oversized file.
+If a continuation READ fails and the CLOSE reply is lost, the outcome is
+unknown and preserves the READ error and any confirmed prefix.
+
+Malformed requests, unavailable replay space, security and session failures
+can stop the outer COMPOUND. The server requires cachethis and checks the
+worst-case reply for a contiguous run before opening a file. The calculation
+includes each operation header once and reserves space for an error from
+the operation following the run, if any. With the flag
+enabled it negotiates at most four slots and up to 1 MiB of cached reply
+per slot, subject to the client offer and global reservation limit. This
+affects standard peers on the same test endpoint too. Replaying the same
+session, slot, sequence and request returns the cached payload and retained
+state. The high-level client surfaces ambiguous transport failures without
+reopening the path. It may reconnect after a rejected initial SEQUENCE or
+before dispatching a new call on a quarantined connection. Paths queued
+locally for fallback do not count as dispatched groups.
+
+With `--state-dir`, the server records a retained OPEN before returning
+its stateid. The ordinary CLOSE removes that grant. Probes, misses and
+inline reads that release their OPEN leave the recovery ledger unchanged.
+The ledger distinguishes compact private group IDs from ordinary owner byte
+arrays. On restart, the server discards private grouped opens because clients
+cannot reclaim them. They neither start grace nor delay its completion for
+ordinary clients. The server batches ledger writes across grouped opens and their
+PUTFH/CLOSE operations while holding the export write lock. It persists the
+successful prefix even when a later operation fails, before releasing that
+lock or caching the reply.
+
+Run `cargo test -p vnfs-test-server --test try_group` on Linux with Python 3
+for real RPC tests, including dropped replies and name replacement.
+See the [benchmark](../benchmarks/nfs-try-group/README.md).

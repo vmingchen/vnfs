@@ -1104,6 +1104,30 @@ impl Compound {
         });
     }
 
+    pub(crate) fn try_group(&mut self, root: &[u8], path: &[u8], count: u32) {
+        self.cache_reply = true;
+        self.opens |= count != 0;
+        let (nfs_fh4_val, nfs_fh4_len) = self.keep(root);
+        let (utf8string_val, utf8string_len) = self.keep_name(path);
+        self.push(nfs_argop4 {
+            argop: nfs_opnum4_NFS4_OP_TRY_GROUP,
+            nfs_argop4_u: nfs_argop4__bindgen_ty_1 {
+                optry_group: TRY_GROUP4args {
+                    version: VNFS_TRY_GROUP_V1,
+                    root: nfs_fh4 {
+                        nfs_fh4_len,
+                        nfs_fh4_val,
+                    },
+                    path: utf8string {
+                        utf8string_len,
+                        utf8string_val,
+                    },
+                    count,
+                },
+            },
+        });
+    }
+
     pub(crate) fn requires_cached_reply(&self) -> bool {
         self.cache_reply
     }
@@ -1329,8 +1353,10 @@ pub(crate) fn validate_response_ops(request: &[nfs_argop4], res: &COMPOUND4res) 
         // checked above; index is strictly below count.
         let actual = unsafe { &*res.resarray.resarray_val.add(index) };
         if actual.resop != expected.argop
-            && !(expected.argop == nfs_opnum4_NFS4_OP_RENAME2
-                && actual.resop == nfs_opnum4_NFS4_OP_ILLEGAL
+            && !(matches!(
+                expected.argop,
+                nfs_opnum4_NFS4_OP_RENAME2 | nfs_opnum4_NFS4_OP_TRY_GROUP
+            ) && actual.resop == nfs_opnum4_NFS4_OP_ILLEGAL
                 && response_op_status(actual) == nfsstat4_NFS4ERR_OP_ILLEGAL)
         {
             return Err(RpcError::transport_with_kind(
@@ -1452,6 +1478,7 @@ fn response_op_status(ro: &nfs_resop4) -> u32 {
             nfs_opnum4_NFS4_OP_SETATTR => ro.nfs_resop4_u.opsetattr.status,
             nfs_opnum4_NFS4_OP_READDIR => ro.nfs_resop4_u.opreaddir.status,
             nfs_opnum4_NFS4_OP_REMOVE => ro.nfs_resop4_u.opremove.status,
+            nfs_opnum4_NFS4_OP_TRY_GROUP => ro.nfs_resop4_u.optry_group.status,
             nfs_opnum4_NFS4_OP_ILLEGAL => ro.nfs_resop4_u.opillegal.status,
             nfs_opnum4_NFS4_OP_RENAME | nfs_opnum4_NFS4_OP_RENAME2 => {
                 ro.nfs_resop4_u.oprename.status

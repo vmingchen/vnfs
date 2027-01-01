@@ -1669,6 +1669,26 @@ extern "C" {
 	};
 	typedef struct READ4res READ4res;
 
+	/* Private fixed, non-recursive read group. See docs/NFS_EXTENSIONS.md. */
+	#define VNFS_TRY_GROUP_V1 0x564e0101U
+	typedef struct TRY_GROUP4args {
+		uint32_t version;
+		nfs_fh4 root;
+		utf8string path;
+		count4 count;
+	} TRY_GROUP4args;
+
+	typedef struct TRY_GROUP4res {
+		nfsstat4 status;
+		uint32_t version;
+		uint32_t step;
+		nfsstat4 inner;
+		nfsstat4 cleanup;
+		nfs_fh4 retained;
+		stateid4 state;
+		READ4resok read;
+	} TRY_GROUP4res;
+
 	struct READDIR4args {
 		nfs_cookie4 cookie;
 		verifier4 cookieverf;
@@ -3115,6 +3135,7 @@ extern "C" {
 
 		/* Private vNFS experiment. See docs/NFS_EXTENSIONS.md. */
 		NFS4_OP_RENAME2 = 128,
+		NFS4_OP_TRY_GROUP = 129,
 		NFS4_OP_ILLEGAL = 10044,
 	};
 	typedef enum nfs_opnum4 nfs_opnum4;
@@ -3145,6 +3166,7 @@ extern "C" {
 			REMOVE4args opremove;
 			RENAME4args oprename;
 			RENAME2_4args oprename2;
+			TRY_GROUP4args optry_group;
 			RENEW4args oprenew;
 			SECINFO4args opsecinfo;
 			SETATTR4args opsetattr;
@@ -3223,6 +3245,7 @@ extern "C" {
 			PUTPUBFH4res opputpubfh;
 			PUTROOTFH4res opputrootfh;
 			READ4res opread;
+			TRY_GROUP4res optry_group;
 			READDIR4res opreaddir;
 			READLINK4res opreadlink;
 			REMOVE4res opremove;
@@ -8700,6 +8723,16 @@ extern "C" {
 				return false;
 			lkhd->flags |= NFS_LOOKAHEAD_REMOVE;
 			break;
+		case NFS4_OP_TRY_GROUP: {
+			TRY_GROUP4args *g = &objp->nfs_argop4_u.optry_group;
+			if (!inline_xdr_u_int32_t(xdrs, &g->version) ||
+			    !xdr_nfs_fh4(xdrs, &g->root) ||
+			    !inline_xdr_bytes(xdrs, (char **)&g->path.utf8string_val,
+					      &g->path.utf8string_len, 4096) ||
+			    !xdr_count4(xdrs, &g->count))
+				return false;
+			break;
+		}
 		case NFS4_OP_RENAME2: {
 			RENAME2_4args *r = &objp->nfs_argop4_u.oprename2;
 			if (!xdr_RENAME4args(xdrs, &r->names) ||
@@ -9078,6 +9111,21 @@ extern "C" {
 			if (!xdr_REMOVE4res(xdrs, &objp->nfs_resop4_u.opremove))
 				return false;
 			break;
+		case NFS4_OP_TRY_GROUP: {
+			TRY_GROUP4res *g = &objp->nfs_resop4_u.optry_group;
+			if (!xdr_nfsstat4(xdrs, &g->status))
+				return false;
+			if (g->status == NFS4_OK &&
+			    (!inline_xdr_u_int32_t(xdrs, &g->version) ||
+			     !inline_xdr_u_int32_t(xdrs, &g->step) ||
+			     !xdr_nfsstat4(xdrs, &g->inner) ||
+			     !xdr_nfsstat4(xdrs, &g->cleanup) ||
+			     !xdr_nfs_fh4(xdrs, &g->retained) ||
+			     !xdr_stateid4(xdrs, &g->state) ||
+			     !xdr_READ4resok(xdrs, &g->read)))
+				return false;
+			break;
+		}
 		case NFS4_OP_RENAME2:
 		case NFS4_OP_RENAME:
 			if (!xdr_RENAME4res(xdrs, &objp->nfs_resop4_u.oprename))

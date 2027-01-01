@@ -220,6 +220,7 @@ impl Trigger {
             "CREATE" => nfs_opnum4_NFS4_OP_CREATE,
             "REMOVE" => nfs_opnum4_NFS4_OP_REMOVE,
             "RENAME" => nfs_opnum4_NFS4_OP_RENAME,
+            "TRY_GROUP" => nfs_opnum4_NFS4_OP_TRY_GROUP,
             "RENAME2" => nfs_opnum4_NFS4_OP_RENAME2,
             "OPENATTR" => nfs_opnum4_NFS4_OP_OPENATTR,
             "DELEGPURGE" => nfs_opnum4_NFS4_OP_DELEGPURGE,
@@ -397,10 +398,10 @@ mod tests {
             LAYOUTRETURN SECINFO_NO_NAME SEQUENCE SET_SSV TEST_STATEID WANT_DELEGATION
             DESTROY_CLIENTID RECLAIM_COMPLETE ALLOCATE COPY COPY_NOTIFY DEALLOCATE IO_ADVISE
             LAYOUTERROR LAYOUTSTATS OFFLOAD_CANCEL OFFLOAD_STATUS READ_PLUS SEEK WRITE_SAME
-            CLONE GETXATTR SETXATTR LISTXATTR REMOVEXATTR RENAME2";
+            CLONE GETXATTR SETXATTR LISTXATTR REMOVEXATTR RENAME2 TRY_GROUP";
         let mut names = names.split_whitespace();
         for op in (nfs_opnum4_NFS4_OP_ACCESS..=nfs_opnum4_NFS4_OP_REMOVEXATTR)
-            .chain([nfs_opnum4_NFS4_OP_RENAME2])
+            .chain([nfs_opnum4_NFS4_OP_RENAME2, nfs_opnum4_NFS4_OP_TRY_GROUP])
         {
             let name = names.next().unwrap();
             let mut faults = Faults::default();

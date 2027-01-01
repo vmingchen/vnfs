@@ -1,0 +1,108 @@
+"""Run paired whole-file calls against a private test export, optionally delaying each RPC."""
+import argparse
+import os
+from pathlib import Path
+import random
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+def record(stream):
+    data = bytearray()
+    while True:
+        marker = stream.read(4)
+        if not marker:
+            return None
+        size, = struct.unpack("!I", marker)
+        data.extend(marker)
+        data.extend(stream.read(size & 0x7fffffff))
+        if size >> 31:
+            return data
+
+
+class Relay(socketserver.StreamRequestHandler):
+    def handle(self):
+        with socket.create_connection(self.server.target) as peer, peer.makefile("rb") as replies:
+            for sock in (peer, self.request):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            while request := record(self.rfile):
+                time.sleep(self.server.delay)
+                peer.sendall(request)
+                self.request.sendall(record(replies))
+
+
+def run(args, misses, directory):
+    mask = ["0"] * misses + ["1"] * (args.paths - misses)
+    if args.pattern == "random":
+        random.Random(args.seed).shuffle(mask)
+    elif args.pattern == "last":
+        mask.reverse()
+    elif args.pattern == "alternating":
+        assert misses * 2 == args.paths
+        mask = list("01" * misses)
+    for i, bit in enumerate(mask):
+        if bit == "1":
+            (directory / f"file-{i}").write_bytes(bytes([i % 256]) * args.size)
+    options = ["--try-group"]
+    if args.state_dir:
+        state = directory.parent / "state"
+        state.mkdir(mode=0o700)
+        options.extend(["--state-dir", state])
+    server = subprocess.Popen([args.bin / "vnfs-test-server", *options, directory,
+                               "127.0.0.1:0"], stdout=subprocess.PIPE, text=True)
+    relay = None
+    try:
+        host = server.stdout.readline().strip().split()[1]
+        if args.delay:
+            relay = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Relay)
+            relay.target = ("127.0.0.1", int(host.split(":")[1]))
+            relay.delay = args.delay / 1000
+            threading.Thread(target=relay.serve_forever, daemon=True).start()
+            host = "127.0.0.1:" + str(relay.server_address[1])
+        print(f"{misses} misses", file=sys.stderr)
+        rows = subprocess.check_output([args.bin / "examples/try_group", host, str(args.size),
+                                        str(args.samples), "".join(mask)], text=True,
+                                       env=dict(os.environ, VNFS_STATS="1"))
+        for row in rows.splitlines():
+            print(args.paths, misses, args.size, args.pattern, args.seed, args.delay, int(args.state_dir), row, sep=",")
+        sys.stdout.flush()
+    finally:
+        server.terminate()
+        server.wait()
+        if relay:
+            relay.shutdown()
+            relay.server_close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--paths", type=int, default=128)
+    parser.add_argument("--size", type=int, default=4096)
+    parser.add_argument("--seed", type=int, default=63)
+    parser.add_argument("--state-dir", action="store_true",
+                        help="enable a private, fresh server recovery ledger for each case")
+    parser.add_argument("--delay", type=float, default=0)
+    parser.add_argument("--samples", type=int, default=30)
+    parser.add_argument("--percent", type=int, nargs="+", default=[0, 1, 10, 50, 90, 100])
+    parser.add_argument("--pattern", choices=["random", "first", "last", "alternating"], default="random")
+    parser.add_argument("--bin", type=Path, default=Path("target/release"))
+    args = parser.parse_args()
+    print("paths,missing,size,pattern,seed,delay_ms,state_dir,pair,arm,ns,calls,ops,request_bytes,client_cpu_ns")
+    if args.paths < 1 or args.samples < 1 or args.size < 0 or args.delay < 0:
+        parser.error("positive paths and samples, nonnegative size and delay required")
+    if any(p < 0 or p > 100 for p in args.percent):
+        parser.error("expected percentages between 0 and 100")
+    counts = dict.fromkeys(round(args.paths * p / 100) for p in args.percent)
+    if args.pattern == "alternating" and any(n * 2 != args.paths for n in counts):
+        parser.error("alternating requires even paths and --percent 50")
+    for count in counts:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vnfs-try-") as tmp:
+            export = Path(tmp) / "export"
+            export.mkdir()
+            run(args, count, export)

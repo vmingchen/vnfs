@@ -302,6 +302,13 @@ impl NfsBuilder {
         self
     }
 
+    /// Require private NFSv4.2 TRY_GROUP v1 for independent whole-file reads.
+    /// Only enable on explicitly configured test servers.
+    pub fn experimental_try_group(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.experimental_try_group(enabled);
+        self
+    }
+
     /// Require the private vNFS RENAME2 extension (opcode 128, NFSv4.2 only).
     /// Enable only for a cooperating server with exclusive namespace control.
     /// Ordinary connections never send this opcode.

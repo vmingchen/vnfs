@@ -69,7 +69,7 @@ vnfs_mount_test_binary=''
 transfer_test_binary=''
 if [[ $mode == client-suites ]]; then
     # These client/server tests start private loopback exports on ephemeral ports.
-    cargo test -p vnfs-test-server --locked --test rename2
+    cargo test -p vnfs-test-server --locked --test rename2 --test try_group
     test_binary=$(build_test_binary -p vfsi-nfs --features cache --test cache)
     test -x "$test_binary"
     nfs_binaries=$(build_test_binary -p vfsi-nfs --features "server-copy test-faults" \

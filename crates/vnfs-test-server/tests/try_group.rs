@@ -1,0 +1,504 @@
+//! Exercise the real client, XDR codec, session and server on a private loopback export.
+mod common;
+use common::Server;
+use std::{fs, io::ErrorKind, process::Command};
+use vfsi_nfs::{FsClient, NfsVecFs, VfsiExt};
+
+impl Server {
+    fn client(&self) -> FsClient<NfsVecFs> {
+        FsClient::new(
+            NfsVecFs::builder(&self.host)
+                .experimental_try_group(true)
+                .connect()
+                .unwrap(),
+        )
+    }
+}
+
+use vfsi_nfs::compound::thread_compound_stats;
+
+#[test]
+fn independent_misses_and_duplicate_hits_share_a_single_rpc() {
+    let s = Server::start(&["--try-group"]);
+    fs::write(s.path.join("a"), "A").unwrap();
+    fs::create_dir(s.path.join("dir")).unwrap();
+    fs::write(s.path.join("dir/b"), "B").unwrap();
+    fs::write(s.path.join("empty"), "").unwrap();
+    let c = s.client();
+    thread_compound_stats();
+    let rows = c
+        .vread_each(&[
+            "missing",
+            "a",
+            "none/b",
+            "dir/missing",
+            "dir/b",
+            "a",
+            "empty",
+            "missing",
+        ])
+        .unwrap();
+    assert_eq!(rows.len(), 8);
+    for (i, expected) in [
+        None,
+        Some("A"),
+        None,
+        None,
+        Some("B"),
+        Some("A"),
+        Some(""),
+        None,
+    ]
+    .iter()
+    .enumerate()
+    {
+        match expected {
+            None => assert_eq!(
+                rows[i].as_ref().unwrap_err().cause().kind(),
+                ErrorKind::NotFound,
+                "{rows:?}"
+            ),
+            Some(v) => assert_eq!(rows[i].as_ref().unwrap(), v.as_bytes()),
+        }
+    }
+    assert_eq!(thread_compound_stats().0, 1);
+}
+
+#[test]
+fn probe_requires_both_opt_ins_and_minor_two() {
+    for (args, minor) in [(vec![], 2), (vec!["--try-group"], 1)] {
+        let s = Server::start(&args);
+        assert_eq!(
+            NfsVecFs::builder(&s.host)
+                .minor_version(Some(minor))
+                .experimental_try_group(true)
+                .connect()
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        let ordinary = FsClient::new(NfsVecFs::builder(&s.host).connect().unwrap());
+        fs::write(s.path.join("regular"), "ok").unwrap();
+        assert_eq!(ordinary.vread(&["regular"]).unwrap()[0], b"ok");
+    }
+}
+
+#[test]
+fn short_reads_continue_and_release_private_owners() {
+    let s = Server::start(&[
+        "--try-group",
+        "--max-read",
+        "512",
+        "--max-open-states-per-client",
+        "2",
+    ]);
+    let content = [9u8; 1301];
+    fs::write(s.path.join("one"), content).unwrap();
+    fs::hard_link(s.path.join("one"), s.path.join("two")).unwrap();
+    let c = s.client();
+    for _ in 0..3 {
+        assert_eq!(
+            c.vread(&["one", "two"]).unwrap(),
+            [content.to_vec(), content.to_vec()]
+        );
+    }
+}
+
+#[test]
+fn cached_replay_after_path_replacement_and_invalid_groups() {
+    let s = Server::start(&["--try-group", "--drop-reply-on", "TRY_GROUP:1"]);
+    run_wire_test(&s, "replay");
+}
+
+#[test]
+fn exact_fit_cached_group_replies() {
+    run_wire_test(&Server::start(&["--try-group"]), "limits");
+}
+
+#[test]
+fn persist_only_retained_group_opens() {
+    let s = Server::start_with_options(&["--try-group"], true);
+    run_wire_test(&s, "recovery");
+}
+
+#[test]
+fn restart_with_only_group_opens_skips_grace() {
+    let mut s = Server::start_with_options(&["--try-group"], true);
+    run_wire_test(&s, "seed-groups");
+    s.restart();
+    assert_eq!(s.client().vread(&["file"]).unwrap()[0], [b'x'; 16]);
+}
+
+#[test]
+fn restart_with_oversized_private_owners_skips_grace() {
+    let mut s = Server::start_with_options(&["--try-group"], true);
+    run_wire_test(&s, "seed-groups");
+    s.stop();
+    // Before compact group IDs, private owners were padded beyond the wire limit.
+    let ledger = s.path.parent().unwrap().join("state/state.json");
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+    for grant in state["grants"].as_array_mut().unwrap() {
+        let id = grant["owner"]["group"].as_u64().unwrap();
+        let mut name = vec![0; nfsv41_sys::NFS4_OPAQUE_LIMIT as usize + 1];
+        name[..8].copy_from_slice(&id.to_be_bytes());
+        grant["owner"] = name.into();
+    }
+    fs::write(ledger, serde_json::to_vec(&state).unwrap()).unwrap();
+    s.restart();
+    assert_eq!(s.client().vread(&["file"]).unwrap()[0], [b'x'; 16]);
+}
+
+#[test]
+fn restart_with_mixed_opens_waits_only_for_wire_reclaim() {
+    let mut s = Server::start_with_options(&["--try-group", "--rw"], true);
+    run_wire_test(&s, "seed-mixed");
+    s.restart();
+    run_wire_test(&s, "reclaim-mixed");
+    assert_eq!(s.client().vread(&["file"]).unwrap()[0], [b'x'; 16]);
+}
+
+fn run_wire_test(s: &Server, case: &str) {
+    assert!(
+        Command::new("python3")
+            .args([
+                "-B",
+                "tests/try_group.py",
+                s.host.split_once(':').unwrap().1
+            ])
+            .arg(&s.path)
+            .arg(case)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn read_and_cleanup_faults_do_not_orphan_state_or_abort_siblings() {
+    for fault in ["READ:1:IO", "CLOSE:1:IO", "OPEN:1:ACCESS"] {
+        let s = Server::start(&[
+            "--try-group",
+            "--fail-on",
+            fault,
+            "--max-open-states-per-client",
+            "1",
+        ]);
+        fs::write(s.path.join("one"), "ok").unwrap();
+        let c = s.client();
+        thread_compound_stats();
+        let rows = c.vread_each(&["one", "one", "one"]).unwrap();
+        assert!(rows[0].is_err(), "{fault}");
+        assert_eq!(rows[1].as_ref().unwrap(), b"ok");
+        assert_eq!(rows[2].as_ref().unwrap(), b"ok");
+        assert_eq!(thread_compound_stats().0, 1);
+    }
+}
+
+#[test]
+fn symlinks_and_shared_byte_limits() {
+    use vfsi_nfs::api::ReadOptions;
+    let s = Server::start(&["--try-group"]);
+    fs::write(s.path.join("file"), "data").unwrap();
+    std::os::unix::fs::symlink("file", s.path.join("link")).unwrap();
+    let c = s.client();
+    let rows = c.vread_each(&["link", "no", "file"]).unwrap();
+    assert_eq!(rows[0].as_ref().unwrap(), b"data");
+    assert_eq!(rows[2].as_ref().unwrap(), b"data");
+    let opts = ReadOptions::new().with_max_total_bytes(4usize.try_into().unwrap());
+    let rows = c.vread_each_with(&["file", "missing"], opts).unwrap();
+    assert_eq!(rows[0].as_ref().unwrap(), b"data");
+    assert_eq!(
+        rows[1].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+    assert!(
+        c.vread_each_with(
+            &["file"],
+            ReadOptions::new().with_max_total_bytes(3usize.try_into().unwrap())
+        )
+        .unwrap()[0]
+            .is_err()
+    );
+}
+
+#[test]
+fn planner_splits_without_retrying_misses() {
+    let s = Server::start(&["--try-group"]);
+    let mut fs = NfsVecFs::builder(&s.host)
+        .experimental_try_group(true)
+        .connect()
+        .unwrap();
+    fs.set_max_compound_bytes(4096);
+    let c = FsClient::new(fs);
+    let names = vec!["missing"; 128];
+    thread_compound_stats();
+    let rows = c.vread_each(&names).unwrap();
+    assert_eq!(rows.len(), names.len());
+    assert!(
+        rows.iter()
+            .all(|r| r.as_ref().unwrap_err().cause().kind() == ErrorKind::NotFound)
+    );
+    assert!(thread_compound_stats().0 > 1);
+}
+
+#[test]
+fn expired_session_reprobes_before_new_groups() {
+    let s = Server::start(&["--try-group", "--lease-seconds", "1"]);
+    let c = s.client();
+    fs::write(s.path.join("file"), "ok").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let rows = c.vread_each(&["absent", "file"]).unwrap();
+    assert_eq!(rows[1].as_ref().unwrap(), b"ok");
+    thread_compound_stats();
+    assert_eq!(c.vread(&["file"]).unwrap()[0], b"ok");
+    assert_eq!(thread_compound_stats().0, 1);
+}
+
+#[test]
+fn partial_read_failure_keeps_siblings_and_releases_both_handles() {
+    let s = Server::start(&[
+        "--try-group",
+        "--max-read",
+        "512",
+        "--max-open-states-per-client",
+        "2",
+        "--fail-on",
+        "READ:3:IO",
+    ]);
+    let payload = vec![5; 1024];
+    fs::write(s.path.join("file"), &payload).unwrap();
+    let c = s.client();
+    let rows = c.vread_each(&["file", "file"]).unwrap();
+    assert!(rows[0].is_err());
+    assert_eq!(rows[1].as_ref().unwrap(), &payload);
+    thread_compound_stats();
+    assert_eq!(
+        c.vread(&["file", "file"]).unwrap(),
+        [payload.clone(), payload]
+    );
+    // Initial groups, one continuation vector, one close vector.
+    assert_eq!(thread_compound_stats().0, 3);
+}
+
+#[test]
+fn all_missing_and_all_present_use_identical_small_file_packing() {
+    let s = Server::start(&["--try-group"]);
+    let c = s.client();
+    fs::write(s.path.join("yes"), [13; 4096]).unwrap();
+    for (name, present) in [("yes", true), ("no", false)] {
+        thread_compound_stats();
+        let rows = c.vread_each(&[name; 128]).unwrap();
+        assert_eq!(rows.len(), 128);
+        for row in rows {
+            if present {
+                assert_eq!(row.unwrap(), [13; 4096]);
+            } else {
+                assert_eq!(row.unwrap_err().cause().kind(), ErrorKind::NotFound);
+            }
+        }
+        assert_eq!(thread_compound_stats().0, 1);
+    }
+}
+
+#[test]
+fn lost_data_reply_does_not_retry_by_path() {
+    // The first successful group is the probe.
+    let s = Server::start(&["--try-group", "--drop-reply-on", "TRY_GROUP:2"]);
+    fs::write(s.path.join("a"), "ok").unwrap();
+    let metrics = vfsi_nfs::telemetry::Telemetry::default();
+    let c = FsClient::new(
+        NfsVecFs::builder(&s.host)
+            .telemetry(metrics.clone())
+            .experimental_try_group(true)
+            .request_timeout(std::time::Duration::from_secs(1))
+            .connect()
+            .unwrap(),
+    );
+    let rows = c.vread_each(&["a", "missing"]).unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let error = row.unwrap_err();
+        assert!(
+            vfsi_nfs::transport_kind(error.cause()).is_some(),
+            "{error:?}"
+        );
+    }
+    assert_eq!(metrics.snapshot().calls, 1);
+    assert_eq!(metrics.snapshot().transport_errors, 1);
+    assert_eq!(metrics.reconnect_attempts(), 0);
+    fs::write(s.path.join("a"), "new").unwrap();
+    assert_eq!(c.vread(&["a"]).unwrap()[0], b"new");
+    assert_eq!(metrics.reconnect_attempts(), 1);
+}
+
+#[test]
+fn retained_reads_resume_after_open_limit() {
+    let s = Server::start(&[
+        "--try-group",
+        "--max-read",
+        "512",
+        "--max-open-states-per-client",
+        "32",
+    ]);
+    let c = s.client();
+    let names: Vec<_> = (0..33).map(|i| format!("file-{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        fs::write(s.path.join(name), [i as u8; 600]).unwrap();
+    }
+    thread_compound_stats();
+    let rows = c.vread_each(&names).unwrap();
+    assert_eq!(rows.len(), 33);
+    for (i, row) in rows.into_iter().enumerate() {
+        assert_eq!(row.unwrap(), [i as u8; 600]);
+    }
+    assert_eq!(thread_compound_stats().0, 6);
+}
+
+#[test]
+fn drain_failed_retained_close_before_next_open() {
+    let s = Server::start(&[
+        "--try-group",
+        "--max-read",
+        "512",
+        "--max-open-states-per-client",
+        "1",
+        "--fail-on",
+        "CLOSE:1:IO",
+    ]);
+    fs::write(s.path.join("big"), [1; 600]).unwrap();
+    let c = s.client();
+    assert!(c.vread_each(&["big"]).unwrap()[0].is_err());
+    assert_eq!(c.vread(&["big"]).unwrap()[0], [1; 600]);
+}
+
+#[test]
+fn inline_close_error_charges_the_confirmed_read() {
+    let s = Server::start(&["--try-group", "--fail-on", "CLOSE:1:IO"]);
+    fs::write(s.path.join("a"), "abc").unwrap();
+    fs::write(s.path.join("b"), "defg").unwrap();
+    let rows = s
+        .client()
+        .read_files_native(
+            &["a", "b"],
+            vfsi_sync::ReadAllOptions::new().with_max_total_bytes(6),
+        )
+        .unwrap();
+    let error = rows[0].as_ref().unwrap_err();
+    let Some(vfsi_core::IoProgress::Read(progress)) = error.progress() else {
+        panic!("missing inline read")
+    };
+    assert_eq!(progress.data().unwrap(), b"abc");
+    assert!(progress.eof());
+    assert_eq!(
+        rows[1].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::FileTooLarge
+    );
+}
+
+#[test]
+fn lost_close_promotes_read_error_without_losing_prefix() {
+    let s = Server::start(&[
+        "--try-group",
+        "--max-read",
+        "512",
+        "--fail-on",
+        "READ:2:IO",
+        "--drop-uncached-reply-on",
+        "CLOSE:1",
+    ]);
+    fs::write(s.path.join("a"), [7; 600]).unwrap();
+    let c = FsClient::new(
+        NfsVecFs::builder(&s.host)
+            .experimental_try_group(true)
+            .request_timeout(std::time::Duration::from_secs(1))
+            .connect()
+            .unwrap(),
+    );
+    let rows = c
+        .read_files_native(&["a"], vfsi_sync::ReadAllOptions::new())
+        .unwrap();
+    let error = rows[0].as_ref().unwrap_err();
+    assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+    assert_eq!(
+        vfsi_nfs::native_status(error.cause()),
+        Some(vfsi_core::StatusCode::Nfs(nfsv41_sys::nfsstat4_NFS4ERR_IO))
+    );
+    let Some(vfsi_core::IoProgress::Read(progress)) = error.progress() else {
+        panic!("missing prefix")
+    };
+    assert_eq!(progress.data().unwrap(), [7; 512]);
+    assert!(!progress.eof());
+}
+
+#[test]
+fn drain_failed_fallback_close_before_group_open() {
+    let s = Server::start(&[
+        "--try-group",
+        "--max-open-states-per-client",
+        "1",
+        "--fail-on",
+        "CLOSE:1:IO",
+    ]);
+    fs::write(s.path.join("file"), "content").unwrap();
+    std::os::unix::fs::symlink("file", s.path.join("link")).unwrap();
+    let c = s.client();
+    let rows = c.vread_each(&["link"]).unwrap();
+    let failure = rows[0].as_ref().unwrap_err();
+    assert_eq!(
+        vfsi_nfs::native_status(failure.cause()),
+        Some(vfsi_core::StatusCode::Nfs(nfsv41_sys::nfsstat4_NFS4ERR_IO))
+    );
+    thread_compound_stats();
+    assert_eq!(c.vread(&["file"]).unwrap()[0], b"content");
+    assert_eq!(thread_compound_stats().0, 2);
+}
+
+#[test]
+fn expired_initial_sequence_recovers_after_local_fallback() {
+    let s = Server::start(&["--try-group", "--lease-seconds", "1"]);
+    let mut fs = NfsVecFs::builder(&s.host)
+        .experimental_try_group(true)
+        .connect()
+        .unwrap();
+    // Leave room for the short group but not the first name plus root FH.
+    fs.set_max_compound_bytes(1400);
+    let c = FsClient::new(fs);
+    let long = "x".repeat(190);
+    fs::write(s.path.join("short"), "ok").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let rows = c.vread_each(&[long.as_str(), "short"]).unwrap();
+    assert_eq!(rows[1].as_ref().unwrap(), b"ok");
+    assert_eq!(
+        rows[0].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn continuations_bound_the_cohort_and_probe_eof_one_at_a_time() {
+    let s = Server::start(&["--try-group"]);
+    fs::write(s.path.join("file"), "abc").unwrap();
+    let c = s.client();
+    for budget in [4, 5] {
+        thread_compound_stats();
+        let rows = c
+            .read_files_native(
+                &["file"; 4],
+                vfsi_sync::ReadAllOptions::new().with_max_total_bytes(budget),
+            )
+            .unwrap();
+        // Four first bytes, one optional extra byte, then four EOF probes.
+        assert_eq!(thread_compound_stats().0, 1 + (budget as u64 - 4) + 4 + 1);
+        for (index, row) in rows.into_iter().enumerate() {
+            let error = row.unwrap_err();
+            assert_eq!(error.cause().kind(), ErrorKind::FileTooLarge);
+            let Some(vfsi_core::IoProgress::Read(prefix)) = error.progress() else {
+                panic!("missing bounded prefix")
+            };
+            let len = if index == 0 { budget - 3 } else { 1 };
+            assert_eq!(prefix.data().unwrap(), &b"abc"[..len]);
+            assert!(!prefix.eof());
+        }
+    }
+}

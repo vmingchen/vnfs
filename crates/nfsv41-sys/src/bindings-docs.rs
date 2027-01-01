@@ -10646,6 +10646,58 @@ const _: () = {
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct TRY_GROUP4args {
+    pub version: u32,
+    pub root: nfs_fh4,
+    pub path: utf8string,
+    pub count: count4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of TRY_GROUP4args"][::std::mem::size_of::<TRY_GROUP4args>() - 48usize];
+    ["Alignment of TRY_GROUP4args"][::std::mem::align_of::<TRY_GROUP4args>() - 8usize];
+    ["Offset of field: TRY_GROUP4args::version"]
+        [::std::mem::offset_of!(TRY_GROUP4args, version) - 0usize];
+    ["Offset of field: TRY_GROUP4args::root"]
+        [::std::mem::offset_of!(TRY_GROUP4args, root) - 8usize];
+    ["Offset of field: TRY_GROUP4args::path"]
+        [::std::mem::offset_of!(TRY_GROUP4args, path) - 24usize];
+    ["Offset of field: TRY_GROUP4args::count"]
+        [::std::mem::offset_of!(TRY_GROUP4args, count) - 40usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct TRY_GROUP4res {
+    pub status: nfsstat4,
+    pub version: u32,
+    pub step: u32,
+    pub inner: nfsstat4,
+    pub cleanup: nfsstat4,
+    pub retained: nfs_fh4,
+    pub state: stateid4,
+    pub read: READ4resok,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of TRY_GROUP4res"][::std::mem::size_of::<TRY_GROUP4res>() - 80usize];
+    ["Alignment of TRY_GROUP4res"][::std::mem::align_of::<TRY_GROUP4res>() - 8usize];
+    ["Offset of field: TRY_GROUP4res::status"]
+        [::std::mem::offset_of!(TRY_GROUP4res, status) - 0usize];
+    ["Offset of field: TRY_GROUP4res::version"]
+        [::std::mem::offset_of!(TRY_GROUP4res, version) - 4usize];
+    ["Offset of field: TRY_GROUP4res::step"][::std::mem::offset_of!(TRY_GROUP4res, step) - 8usize];
+    ["Offset of field: TRY_GROUP4res::inner"]
+        [::std::mem::offset_of!(TRY_GROUP4res, inner) - 12usize];
+    ["Offset of field: TRY_GROUP4res::cleanup"]
+        [::std::mem::offset_of!(TRY_GROUP4res, cleanup) - 16usize];
+    ["Offset of field: TRY_GROUP4res::retained"]
+        [::std::mem::offset_of!(TRY_GROUP4res, retained) - 24usize];
+    ["Offset of field: TRY_GROUP4res::state"]
+        [::std::mem::offset_of!(TRY_GROUP4res, state) - 40usize];
+    ["Offset of field: TRY_GROUP4res::read"][::std::mem::offset_of!(TRY_GROUP4res, read) - 56usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct READDIR4args {
     pub cookie: nfs_cookie4,
     pub cookieverf: verifier4,
@@ -14619,6 +14671,8 @@ pub const VNFS_RENAME_NOREPLACE: u32 = 1;
 pub const VNFS_RENAME_EXCHANGE: u32 = 2;
 pub const VNFS_RENAME_MATCH: u32 = 4;
 pub const VNFS_RENAME_PROBE_V1: u32 = 1447952385;
+pub const VNFS_TRY_GROUP_V1: u32 = 1447952641;
+pub const nfs_opnum4_NFS4_OP_TRY_GROUP: nfs_opnum4 = 129;
 pub const nfs_opnum4_NFS4_OP_RENAME2: nfs_opnum4 = 128;
 pub const nfs_opnum4_NFS4_OP_ILLEGAL: nfs_opnum4 = 10044;
 pub type nfs_opnum4 = ::std::os::raw::c_uint;
@@ -14649,6 +14703,7 @@ pub union nfs_argop4__bindgen_ty_1 {
     pub opopen_confirm: OPEN_CONFIRM4args,
     pub opopen_downgrade: OPEN_DOWNGRADE4args,
     pub opputfh: PUTFH4args,
+    pub optry_group: TRY_GROUP4args,
     pub opread: READ4args,
     pub opreaddir: READDIR4args,
     pub opremove: REMOVE4args,
@@ -14879,6 +14934,7 @@ pub union nfs_resop4__bindgen_ty_1 {
     pub opputfh: PUTFH4res,
     pub opputpubfh: PUTPUBFH4res,
     pub opputrootfh: PUTROOTFH4res,
+    pub optry_group: TRY_GROUP4res,
     pub opread: READ4res,
     pub opreaddir: READDIR4res,
     pub opreadlink: READLINK4res,
