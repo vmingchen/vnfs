@@ -2,6 +2,7 @@
 #include <vfsi_snapshot.h>
 
 static int released, incomplete;
+static size_t name_len = 5;
 static char seed;
 static void release(struct vfsi_dir_cursor *cursor) {
     assert(cursor == (void *)&seed);
@@ -17,7 +18,7 @@ static int list(struct vfsi_fs *fs, const char *const *dirs, struct vfsi_dir_cur
                 struct vfsi_listing *results) {
     (void)fs; (void)dirs; (void)seeds; (void)options;
     assert(count == 2 && flags == VFSI_LIST_CHILDREN);
-    row = (struct vfsi_entry){ .name="child", .name_len=5, .cursor=(void *)&seed,
+    row = (struct vfsi_entry){ .name="child", .name_len=name_len, .cursor=(void *)&seed,
         .attrs={.struct_size=sizeof(row.attrs), .abi_version=VFSI_ABI_VERSION,
                 .ftype=VFSI_FTYPE_DIRECTORY, .returned=VFSI_ATTR_MODE} };
     if (!incomplete) results[0].storage=(void *)&seed;
@@ -47,5 +48,19 @@ int main(void) {
     options.max_path_bytes = 9;
     assert(vfsi_vsnapshot(&api, NULL, paths, seeds, 2, &options, 11, out) == EFBIG);
     assert(released == 4 && !b.entries);
+    options.max_path_bytes = 10;
+    options.attributes |= VFSI_ATTR_SIZE;
+    assert(vfsi_vsnapshot(&api, NULL, paths, seeds, 2, &options, 11, out) == EIO);
+    assert(released == 5 && !a.storage && !b.storage);
+    options.attributes = 0;
+    options.optional_attributes = VFSI_ATTR_SIZE;
+    name_len = 4;
+    assert(vfsi_vsnapshot(&api, NULL, paths, seeds, 2, &options, 11, out) == EIO);
+    assert(released == 6 && !a.storage && !b.storage);
+    name_len = 5;
+    assert(!vfsi_vsnapshot(&api, NULL, paths, seeds, 2, &options, 11, out));
+    clear(&a);
+    clear(&b);
+    assert(released == 7);
     return 0;
 }

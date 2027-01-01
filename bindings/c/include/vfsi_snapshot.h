@@ -29,6 +29,7 @@ static inline int vfsi_vsnapshot(const vfsi_dynamic_api *api, struct vfsi_fs *fs
   memset(lists, 0, sizeof(lists));
   int rc = api->vlist(fs, paths, seeds, count, options, VFSI_LIST_CHILDREN, lists);
   size_t bytes = options->max_path_bytes, entries = options->max_entries;
+  const uint32_t required = options->attributes | VFSI_ATTR_MODE;
   for (size_t i = 0; !rc && i < count; ++i) {
     const struct vfsi_listing *s = lists + i;
     if (!s->storage || (s->count && !s->entries)) { rc = EIO; break; }
@@ -45,7 +46,9 @@ static inline int vfsi_vsnapshot(const vfsi_dynamic_api *api, struct vfsi_fs *fs
       }
       if (row->attrs.abi_version != VFSI_ABI_VERSION ||
           row->attrs.struct_size < sizeof(row->attrs) ||
-          !row->name || !row->name_len || strchr(row->name, '/') ||
+          (row->attrs.returned & required) != required ||
+          !row->name || !row->name_len ||
+          strcspn(row->name, "/") != row->name_len || row->name[row->name_len] ||
           !strcmp(row->name, ".") || !strcmp(row->name, "..") ||
           (row->cursor && row->attrs.ftype != VFSI_FTYPE_DIRECTORY)) {
         rc = EIO;
