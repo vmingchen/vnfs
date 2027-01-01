@@ -21,6 +21,17 @@ use crate::session::Session;
 use vfsi_core::{RpcError, RpcResult};
 mod completion;
 mod try_group;
+
+/// Indexed like the submitted metadata operations. Allocate only on an outer
+/// rejection, whose status must never be interpreted as a path lookup error.
+#[derive(Default)]
+pub(crate) struct MetadataRejections(Vec<bool>);
+
+impl MetadataRejections {
+    pub(crate) fn contains(&self, index: usize) -> bool {
+        self.0.get(index).copied().unwrap_or(false)
+    }
+}
 pub(crate) use completion::finish_slots;
 mod io_progress;
 mod open;
@@ -147,6 +158,7 @@ pub struct NfsClient {
     // Compare before and after a synchronous multi-step operation to tell
     // local packing errors from failures after an earlier RPC was attempted.
     dispatch_count: u64,
+    metadata_groups: bool,
     root: NfsFh,
     /// Caller cap for an encoded request, including a reserved RPC/auth
     /// envelope. The effective cap never exceeds CREATE_SESSION's confirmed
@@ -1503,6 +1515,7 @@ impl NfsClient {
             configured_max_request_bytes,
             rpc_envelope_reserve,
             dispatch_count: 0,
+            metadata_groups: false,
             deferred_path_closes: Vec::new(),
             quarantined_opens: false,
             next_public_open_owner_id: 0,
@@ -4473,30 +4486,32 @@ impl NfsClient {
         &mut self,
         ops: &[PathGetattrOp],
     ) -> vfsi_core::EachResult<Vec<u8>> {
-        self.getattr_path_with_bitmap(ops).map(|results| {
-            results
-                .into_iter()
-                .map(|result| result.map(|(_, bytes)| bytes))
-                .collect()
-        })
+        self.getattr_path_with_bitmap(ops, &mut MetadataRejections::default())
+            .map(|results| {
+                results
+                    .into_iter()
+                    .map(|result| result.map(|(_, bytes)| bytes))
+                    .collect()
+            })
     }
 
     pub(crate) fn getattr_path_with_bitmap(
         &mut self,
         ops: &[PathGetattrOp],
+        rejected: &mut MetadataRejections,
     ) -> vfsi_core::EachResult<ReturnedAttrs> {
         use vfsi_core::OpError;
         if !ops.is_empty() {
             self.ensure_usable()
                 .map_err(vfsi_core::internal::errors::from_rpc)?;
         }
-        let mut slots: Vec<Option<vfsi_core::OpResult<ReturnedAttrs>>> =
-            (0..ops.len()).map(|_| None).collect();
+        let mut slots = self.try_metadata(ops, nfs_opnum4_NFS4_OP_GETATTR, rejected);
+        let grouped = slots.iter().any(Option::is_some);
         let per_file = 4;
         let reserve = 16;
         let mut global = 0;
         let mut max_items = usize::MAX;
-        let mut dispatched = false;
+        let mut dispatched = grouped;
         while global < ops.len() {
             let budget = self
                 .op_budget_for(b"getattrv1", 1 + per_file)

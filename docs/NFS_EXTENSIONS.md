@@ -9,6 +9,7 @@ Keep the server options off on endpoints shared with unrelated clients.
 | --- | ---: | --- | --- | --- |
 | [RENAME2 v1](#rename2-v1) | 128 | NFSv4.2 | `--rename2` | `experimental_rename2(true)` |
 | [TRY_GROUP v1](#try_group-v1) | 129 | NFSv4.2 | `--try-group` | `experimental_try_group(true)` |
+| [TRY_GROUP v2](#try_group-v2) | 129 | NFSv4.2 | `--try-group` | `experimental_try_group(true)` |
 
 For future extensions, record the wire version, activation and detection
 rules, XDR layout, failure and replay behavior, and interoperability tests
@@ -271,3 +272,82 @@ lock or caching the reply.
 Run `cargo test -p vnfs-test-server --test try_group` on Linux with Python 3
 for real RPC tests, including dropped replies and name replacement.
 See the [benchmark](../benchmarks/nfs-try-group/README.md).
+
+## TRY_GROUP v2
+
+The same private opcode now supports independent path metadata queries.
+With the opt-in above, use the existing `Vfsi` methods. For example, after
+connecting to the sample export, query both files and the missing path in
+one call.
+
+```rust
+use vnfs::Vfsi;
+let rows = fs.vattrs_each(&["a", "missing", "c"], Default::default())?;
+assert_eq!(rows[0].as_ref().unwrap().len(), Some(1));
+assert_eq!(rows[1].as_ref().unwrap_err().cause().kind(), std::io::ErrorKind::NotFound);
+assert_eq!(rows[2].as_ref().unwrap().len(), Some(1));
+```
+
+After confirming v1, the client sends a second cached empty probe on each
+connection. It uses version `0x564e0102` with empty root and path and a
+zero recipe. A v1-only peer can decode this exact envelope and return
+`NFS4ERR_NOTSUPP`. In that case reads still use v1 and metadata uses
+standard NFS. Success must echo v2 with zero step, inner status and recipe.
+Other probe failures reject the opt-in. Unconfigured peers never probe.
+
+### Metadata wire format
+
+The first four fields keep the v1 envelope layout. The last word now
+selects a fixed terminal operation. The request ends there except for
+GETATTR, which appends a standard attribute bitmap. Only probe (0),
+GETATTR (9) and READLINK (27) are legal. There is no nested COMPOUND.
+
+```text
+request       version:u32, root:nfs_fh4, path:opaque<4096>, recipe:u32
+              GETATTR only: request:bitmap4
+outer error   status:nfsstat4
+outer OK      OK, version:u32, step:u32, inner:nfsstat4, recipe:u32
+              inner OK and GETATTR: returned:bitmap4, values:opaque<4096>
+              inner OK and READLINK: target:opaque<4096>
+```
+
+A nonempty path uses the v1 component rules. A zero-length root means
+PUTROOTFH. An explicit handle means PUTFH. LOOKUP runs for every component
+including the leaf, followed by the selected operation. Steps are logical,
+one-based positions, so a successful single-component query ends at 3.
+A failed lookup or terminal operation reports its step and native status
+with no payload. Later groups continue. Oversized attribute values return
+inner `NFS4ERR_REP_TOO_BIG`.
+
+Within a run, adjacent metadata requests starting at the same directory
+and naming the same parent can share the resolved parent handle as in an
+ordinary SAVEFH/RESTOREFH walk. An external rename may therefore leave
+those siblings referring to the previously resolved directory. Each leaf
+is looked up afresh. Failed parent walks are never shared. No group changes
+the outer current or saved handle. No metadata operation creates an OPEN,
+returns a stateid or writes a recovery grant.
+
+The server reserves the entire contiguous run before execution, including
+mixed v1 and v2 operations. Each v2 result includes an eight-byte operation
+header and 16 fixed bytes. GETATTR reserves another 16 bytes for a
+three-word bitmap. Both data recipes reserve four length bytes and 4096
+payload bytes. Session, replay and outer failure rules follow v1.
+
+### Client behavior
+
+- `vattrs_each` preserves per-input masks and the final symlink policy.
+  The existing decoder interprets the returned bitmap. The ordinary path
+  handles descriptors, object handles, roots and paths that cannot fit.
+- `vread_link_each` reads the link directly. `vfilesystem_stats_each` requests
+  filesystem attributes and TYPE together so it can follow final links.
+  The existing resolver handles symlink ancestors and unresolved inputs.
+- Completed indices stay in their original slots during fallback and
+  read-only session recovery. The server can replay a cached mixed reply
+  even after a name changes. This gives no cross-path snapshot.
+- The wire protocol supports heterogeneous compounds. Each portable call
+  requests a single operation family. There is no portable vector ACCESS
+  caller today. A future ACCESS recipe would need a requested permission
+  mask and separate supported and allowed masks. GETATTR mode bits alone
+  cannot provide those results.
+
+See the [metadata measurements](../benchmarks/nfs-try-group/README.md#metadata).

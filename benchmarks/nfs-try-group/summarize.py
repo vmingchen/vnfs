@@ -20,19 +20,22 @@ def interval(ratios):
 groups = defaultdict(lambda: defaultdict(dict))
 for row in csv.DictReader(sys.stdin):
     key = tuple(row[k] for k in ("paths", "missing", "size", "pattern", "seed", "delay_ms"))
-    key += ("state_dir=" + row.get("state_dir", "0"),)
+    key += ("state_dir=" + row.get("state_dir", "0"), row.get("mode", "read"), row.get("depth", "1"))
     arm = groups[key][row["arm"]]
     if row["pair"] in arm:
         raise ValueError("duplicate pair")
     arm[row["pair"]] = row
 
 for case, arms in groups.items():
+    expected = ("standard", "phased", "group") if case[-2] == "read" else ("standard", "group")
+    if arms.keys() != set(expected) or any(
+        rows.keys() != arms["standard"].keys() for rows in arms.values()
+    ):
+        raise ValueError("missing arm or unmatched samples")
     print(" ".join(case))
     pairs = arms["standard"]
-    for name in ("standard", "phased", "group"):
+    for name in expected:
         rows = arms[name]
-        if not rows or rows.keys() != pairs.keys():
-            raise ValueError("missing arm or unmatched samples")
         latencies = [int(r["ns"]) / 1e6 for r in rows.values()]
         median = statistics.median(latencies)
         p99 = f"{quantile(latencies, .99):.3f}" if len(rows) >= 1000 else "-"
@@ -40,9 +43,13 @@ for case, arms in groups.items():
         request = statistics.median(int(r["request_bytes"]) for r in rows.values())
         paths, misses, size = map(int, case[:3])
         cpu = [float(r["client_cpu_ns"]) / 1e6 for r in rows.values() if r.get("client_cpu_ns")]
+        tcp = [int(r["tcp_bytes"]) for r in rows.values() if r.get("tcp_bytes")]
+        server = [float(r["server_cpu_ns"]) / 1e6 for r in rows.values() if r.get("server_cpu_ns")]
         print(f"  {name}: n={len(rows)} p50/p95/p99_ms={median:.3f}/{quantile(latencies, .95):.3f}/{p99}"
               f" compounds={calls:g} request_bytes={request:g} paths/s={paths * 1000 / median:.0f}"
-              f" MiB/s={(paths - misses) * size * 1000 / median / 2**20:.2f}"
+              + (f" MiB/s={(paths - misses) * size * 1000 / median / 2**20:.2f}" if case[-2] == "read" else "")
+              + (f" tcp_bytes={statistics.median(tcp):g}" if tcp else "")
+              + (f" server_cpu_ms={statistics.median(server):.3f}" if server else "")
               + (f" client_cpu_ms={statistics.median(cpu):.3f}" if cpu else ""))
     ratios = [int(pairs[i]["ns"]) / int(arms["group"][i]["ns"]) for i in pairs]
     low, high = interval(ratios)

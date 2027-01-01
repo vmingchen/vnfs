@@ -124,7 +124,20 @@ fn try_group_wire_prefixes_and_inner_failure() {
     ];
     let reply = [0u32, 0, 1, 129, 0, 0x564e0101, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0];
     unsafe {
-        for (words, is_request) in [(&request[..], true), (&reply[..], false)] {
+        let meta = [
+            0u32, 2, 1, 129, 0x564e0102, 3, 0xaabbcc00, 1, 0x61000000, 9, 1, 16,
+        ];
+        let ok = [0u32, 0, 1, 129, 0, 0x564e0102, 3, 0, 9, 1, 16, 8, 0, 42];
+        let miss = [0u32, 0, 1, 129, 0, 0x564e0102, 2, 2, 9];
+        let link = [0u32, 0, 1, 129, 0, 0x564e0102, 3, 0, 27, 1, 0x61000000];
+        for (words, is_request) in [
+            (&request[..], true),
+            (&reply[..], false),
+            (&meta[..], true),
+            (&ok[..], false),
+            (&miss[..], false),
+            (&link[..], false),
+        ] {
             let golden: Vec<_> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
             for length in 0..=golden.len() {
                 let mut wire = golden.clone();
@@ -141,7 +154,7 @@ fn try_group_wire_prefixes_and_inner_failure() {
                     if ok {
                         assert_eq!(
                             (*args.argarray.argarray_val).nfs_argop4_u.optry_group.count,
-                            4096
+                            words[9]
                         );
                         assert_eq!(support::encode_compound(&mut args), golden);
                     }
@@ -153,7 +166,7 @@ fn try_group_wire_prefixes_and_inner_failure() {
                     if ok {
                         assert_eq!(
                             (*res.resarray.resarray_val).nfs_resop4_u.optry_group.inner,
-                            nfsstat4_NFS4ERR_NOENT
+                            words[7]
                         );
                         assert_eq!(support::encode_res(&mut res), golden);
                     }

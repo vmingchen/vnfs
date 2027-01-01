@@ -44,7 +44,7 @@ class Client:
     port = 12049
 
     def __init__(self, minor, slots=1, *, owner=b"vnfs-replay", verifier=bytes(8),
-                 complete=True, reply_limits=(65536, 4096)):
+                 complete=True, reply_limits=(65536, 4096), max_ops=8):
         self.minor = minor
         self.xids = count(1)
         self.sequence = 0
@@ -55,7 +55,7 @@ class Client:
         expect_op(result, EXCHANGE_ID)
         self.client_id = result.read(8)
         (create_sequence,) = read_words(result, 1)
-        channel = words(0, 65536, *reply_limits, 8, slots, 0)
+        channel = words(0, 65536, *reply_limits, max_ops, slots, 0)
         create = words(CREATE_SESSION) + self.client_id + words(create_sequence, 0)
         create += channel + channel + words(0, 0)
         result = self.send(self.compound(create), 1)

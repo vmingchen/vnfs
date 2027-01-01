@@ -36,6 +36,46 @@ pub(super) struct AttrValues {
 }
 
 impl NfsVecFs {
+    // READLINK and filesystem statistics ordinarily resolve handles first.
+    // Only unresolved indices (including symlink ancestors) need that path.
+    pub(super) fn grouped_paths(
+        &mut self,
+        files: &[FileOperand],
+        recipe: u32,
+        attrs: &[u32],
+    ) -> Vec<Option<vfsi_core::OpResult<crate::client::ReturnedAttrs>>> {
+        // Keep local rejections and handle-based inputs out of RPC error
+        // fanout. The ordinary resolver supplies their precise outcomes.
+        let mut slots: Vec<_> = (0..files.len()).map(|_| None).collect();
+        let mut indices = Vec::with_capacity(files.len());
+        let mut ops = Vec::with_capacity(files.len());
+        for (index, file) in files.iter().enumerate() {
+            let Ok(path) = self.regular_io_path(file) else {
+                continue;
+            };
+            indices.push(index);
+            ops.push(crate::client::PathGetattrOp {
+                file: crate::client::FileRef::Path(path.into_os_string().into_vec()),
+                attrs: attrs.to_vec(),
+            });
+        }
+        let mut rejected = crate::client::MetadataRejections::default();
+        let rows = self.nfs.try_metadata(&ops, recipe, &mut rejected);
+        for (position, (index, row)) in indices.into_iter().zip(rows).enumerate() {
+            if let Some(Err(e)) = &row
+                && !rejected.contains(position)
+                && matches!(
+                    vfsi_core::native_status(e.cause()),
+                    Some(vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_SYMLINK))
+                )
+            {
+                continue;
+            }
+            slots[index] = row;
+        }
+        slots
+    }
+
     pub(super) fn observe_opens(
         &mut self,
         files: &[&FileOperand],
@@ -783,18 +823,21 @@ impl NfsVecFs {
             file: crate::client::FileRef::Path(vfsi_core::path::path_bytes(&server_path).to_vec()),
             attrs: request_mask_to_attr_list(&masks),
         };
+        let mut rejected = crate::client::MetadataRejections::default();
         let result = vfsi_core::internal::collect_one(
-            self.nfs.getattr_path_with_bitmap(std::slice::from_ref(&op)),
+            self.nfs
+                .getattr_path_with_bitmap(std::slice::from_ref(&op), &mut rejected),
         );
         let (bitmap, list) = match result {
             Ok(reply) => reply,
             Err(error)
-                if matches!(
-                    vfsi_core::native_status(&error),
-                    Some(vfsi_core::StatusCode::Nfs(
-                        nfsstat4_NFS4ERR_TOO_MANY_OPS | nfsstat4_NFS4ERR_REQ_TOO_BIG
-                    ))
-                ) =>
+                if !rejected.contains(0)
+                    && matches!(
+                        vfsi_core::native_status(&error),
+                        Some(vfsi_core::StatusCode::Nfs(
+                            nfsstat4_NFS4ERR_TOO_MANY_OPS | nfsstat4_NFS4ERR_REQ_TOO_BIG
+                        ))
+                    ) =>
             {
                 // Split deep paths across compounds without changing lookup policy.
                 let fh = self.resolve_directory_path(
@@ -860,7 +903,8 @@ impl NfsVecFs {
                 Err(error) => slots[index] = Some(Err(OpError::not_attempted(error))),
             }
         }
-        let results = match self.nfs.getattr_path_with_bitmap(&ops) {
+        let mut rejected = crate::client::MetadataRejections::default();
+        let results = match self.nfs.getattr_path_with_bitmap(&ops, &mut rejected) {
             Ok(results) => results,
             Err(error) => vfsi_core::internal::errors::fanout(error, indices.len())
                 .map(|cause| Err(OpError::not_attempted(cause)))
@@ -868,7 +912,7 @@ impl NfsVecFs {
         };
 
         let mut fallback = Vec::new();
-        for (index, result) in indices.into_iter().zip(results) {
+        for (position, (index, result)) in indices.into_iter().zip(results).enumerate() {
             let operation = result
                 .and_then(|(bitmap, list)| {
                     parse_metadata_attrs(&bitmap, &list)
@@ -889,7 +933,8 @@ impl NfsVecFs {
                     }
                 });
             if operation.as_ref().is_err_and(|error| {
-                !vfsi_core::transport_kind(error.cause()).is_some()
+                !rejected.contains(position)
+                    && vfsi_core::transport_kind(error.cause()).is_none()
                     && matches!(
                         vfsi_core::native_status(error.cause()),
                         Some(vfsi_core::StatusCode::Nfs(

@@ -1153,11 +1153,30 @@ impl VectorBackend for NfsVecFs {
                 },
             );
         }
-        let resolved = self.resolve_link_sources(paths, None)?;
         let mut slots = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
+        if self.nfs.metadata_groups() {
+            let files: Vec<_> = paths
+                .iter()
+                .map(|path| FileOperand::from_os_path(path))
+                .collect();
+            for (slot, row) in
+                slots
+                    .iter_mut()
+                    .zip(self.grouped_paths(&files, nfs_opnum4_NFS4_OP_READLINK, &[]))
+            {
+                *slot = row.map(|r| r.map(|(_, bytes)| bytes));
+            }
+        }
+        let pending: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.is_none().then_some(i))
+            .collect();
+        let names: Vec<_> = pending.iter().map(|&i| paths[i]).collect();
+        let resolved = self.resolve_link_sources(&names, None)?;
         let mut ops = Vec::with_capacity(paths.len());
         let mut indices = Vec::with_capacity(paths.len());
-        for (index, result) in resolved.into_iter().enumerate() {
+        for (index, result) in pending.into_iter().zip(resolved) {
             match result {
                 Ok((fh, _)) => {
                     indices.push(index);

@@ -780,6 +780,9 @@ fn compound_fault(
     previous: nfs_opnum4,
     operation: nfs_opnum4,
 ) -> Option<nfsstat4> {
+    if operation != nfs_opnum4_NFS4_OP_TRY_GROUP {
+        current.group_parent = None;
+    }
     let (failure, delayed) = apply_fault(operation);
     // Delayed GETATTR must see changes made during the injected pause.
     current.after_lookup = operation == nfs_opnum4_NFS4_OP_GETATTR
@@ -944,7 +947,7 @@ unsafe fn sequence_compound(
         let mut pending_offloads = Vec::new();
         let mut pending_deliveries = Vec::new();
         let mut pending_recalls = Vec::new();
-        let mut pending_getattr = None;
+        let mut pending_getattr = Vec::new();
         let stream = (*req).rq_xdrs;
         let position = (*(*stream).x_ops).x_getpostn.unwrap()(stream);
         let reply_header_bytes =
@@ -1540,7 +1543,7 @@ unsafe fn sequence_compound(
         for offload in pending_offloads {
             offload.start();
         }
-        if let Some(getattr) = pending_getattr {
+        for getattr in pending_getattr {
             getattr.start();
         }
         for recall in pending_recalls {

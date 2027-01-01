@@ -2671,7 +2671,7 @@ impl Export {
         &mut self,
         handle: Handle,
         client: u64,
-        pending_getattr: &mut Option<Getattr>,
+        pending_getattr: &mut Vec<Getattr>,
         pending_recalls: &mut Vec<Recall>,
     ) -> Result<Option<DelegatedAttrs>, nfsstat4> {
         let Some(delegation) = self.delegations.get_mut(&handle).filter(|delegation| {
@@ -2788,7 +2788,7 @@ impl Export {
             }),
             result: Arc::clone(&result),
         });
-        *pending_getattr = Some(Getattr {
+        pending_getattr.push(Getattr {
             callback,
             generation,
             file,

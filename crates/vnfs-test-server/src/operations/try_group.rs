@@ -1,10 +1,18 @@
 //! Non-recursive, read-only TRY_GROUP recipe. No outer filehandle is inherited.
+#![allow(non_upper_case_globals)]
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static OWNER: AtomicU64 = AtomicU64::new(1);
 
 fn reply_bytes(args: TRY_GROUP4args) -> usize {
+    if args.version == VNFS_TRY_GROUP_V2 {
+        return match args.count {
+            nfs_opnum4_NFS4_OP_GETATTR => 16 + 16 + 4 + VNFS_TRY_META_MAX as usize,
+            nfs_opnum4_NFS4_OP_READLINK => 16 + 4 + VNFS_TRY_META_MAX as usize,
+            _ => 16,
+        };
+    }
     if args.count == 0 {
         return 44;
     }
@@ -51,7 +59,8 @@ pub(crate) unsafe fn execute_group(
     budget: usize,
     client: u64,
 ) -> Result<(), nfsstat4> {
-    if args.version != VNFS_TRY_GROUP_V1 {
+    let metadata = args.version == VNFS_TRY_GROUP_V2;
+    if !metadata && args.version != VNFS_TRY_GROUP_V1 {
         return Err(nfsstat4_NFS4ERR_NOTSUPP);
     }
     let probe = args.path.utf8string_len == 0 && args.root.nfs_fh4_len == 0 && args.count == 0;
@@ -63,8 +72,11 @@ pub(crate) unsafe fn execute_group(
         .try_reserve(max)
         .map_err(|_| nfsstat4_NFS4ERR_RESOURCE)?;
     out.word(args.version);
+    if !metadata || probe {
+        outer.group_parent = None;
+    }
     if probe {
-        out.0.resize(44, 0);
+        out.0.resize(max, 0);
         return Ok(());
     }
     if args.path.utf8string_len == 0 || args.count == 0 {
@@ -85,14 +97,26 @@ pub(crate) unsafe fn execute_group(
     {
         return Err(nfsstat4_NFS4ERR_INVAL);
     }
+    if metadata
+        && !matches!(
+            args.count,
+            nfs_opnum4_NFS4_OP_GETATTR | nfs_opnum4_NFS4_OP_READLINK
+        )
+    {
+        return Err(nfsstat4_NFS4ERR_INVAL);
+    }
     let leaf = parts.next_back().unwrap();
+    let parent = &path[..path.len() - leaf.len()];
+    let mut skipped = 0;
     // Stop before touching this name. The caller can finish earlier retained
     // reads, close their states and resume at this exact operation.
-    if outer.retained_group_open && export.client_open_limit_reached(client) {
+    if !metadata && outer.retained_group_open && export.client_open_limit_reached(client) {
         return Err(nfsstat4_NFS4ERR_RESOURCE);
     }
     let mut current = Current::new(2);
-    current.group_owner = Some(OWNER.fetch_add(1, Ordering::Relaxed));
+    if !metadata {
+        current.group_owner = Some(OWNER.fetch_add(1, Ordering::Relaxed));
+    }
     let mut step = 0;
     let mut body = Words::default();
     let mut retained = None;
@@ -100,24 +124,86 @@ pub(crate) unsafe fn execute_group(
     // SAFETY: Each operation below initializes the selected union member.
     // The only pointers refer to the live root handle or path components.
     let result = unsafe {
-        let mut run = |op: nfs_argop4, current: &mut Current, body: &mut Words| {
-            step += 1;
-            body.0.clear();
-            if let Some(error) = crate::apply_fault(op.argop).0 {
-                return Err(error);
-            }
-            execute(&op, export, current, body, args.count as usize, client)
-        };
+        let mut previous = 0;
+        let mut run =
+            |export: &mut Export, op: nfs_argop4, current: &mut Current, body: &mut Words| {
+                step += 1;
+                body.0.clear();
+                if let Some(error) = crate::compound_fault(current, previous, op.argop) {
+                    return Err(error);
+                }
+                previous = op.argop;
+                execute(
+                    &op,
+                    export,
+                    current,
+                    body,
+                    if metadata {
+                        VNFS_TRY_META_MAX as usize
+                    } else {
+                        args.count as usize
+                    },
+                    client,
+                )
+            };
         (|| {
             let mut op: nfs_argop4 = std::mem::zeroed();
-            op.argop = nfs_opnum4_NFS4_OP_PUTFH;
-            op.nfs_argop4_u.opputfh.object = args.root;
-            run(op, &mut current, &mut body)?;
-            for name in parts {
-                op.argop = nfs_opnum4_NFS4_OP_LOOKUP;
-                op.nfs_argop4_u.oplookup.objname = component(name);
-                run(op, &mut current, &mut body)?;
+            if metadata && args.root.nfs_fh4_len == 0 {
+                op.argop = nfs_opnum4_NFS4_OP_PUTROOTFH;
+            } else {
+                op.argop = nfs_opnum4_NFS4_OP_PUTFH;
+                op.nfs_argop4_u.opputfh.object = args.root;
             }
+            run(export, op, &mut current, &mut body)?;
+            // Adjacent metadata siblings share one pinned parent, like a
+            // SAVEFH/RESTOREFH walk. Never reuse a leaf or a failed lookup.
+            let root = current.handle()?;
+            op.argop = nfs_opnum4_NFS4_OP_LOOKUP;
+            if let Some((_, _, handle)) = outer
+                .group_parent
+                .as_ref()
+                .filter(|(start, dir, _)| *start == root && dir == parent)
+            {
+                skipped = parts.count() as u32;
+                current.set_handle(*handle);
+            } else {
+                outer.group_parent = None;
+                for name in parts {
+                    op.nfs_argop4_u.oplookup.objname = component(name);
+                    run(export, op, &mut current, &mut body)?;
+                    if metadata {
+                        check_referral(export, current.handle()?)?;
+                    }
+                }
+                if metadata && !parent.is_empty() {
+                    outer.group_parent = Some((root, parent.to_vec(), current.handle()?));
+                }
+            }
+            if metadata {
+                op.nfs_argop4_u.oplookup.objname = component(leaf);
+                run(export, op, &mut current, &mut body)?;
+                // GETATTR handles referral attributes such as FS_LOCATIONS
+                // itself. READLINK needs the ordinary GETFH marker check.
+                if args.count == nfs_opnum4_NFS4_OP_READLINK {
+                    check_referral(export, current.handle()?)?;
+                }
+                op = std::mem::zeroed();
+                op.argop = args.count;
+                if args.count == nfs_opnum4_NFS4_OP_GETATTR {
+                    op.nfs_argop4_u.opgetattr.attr_request = args.request;
+                }
+                run(export, op, &mut current, &mut body)?;
+                // The normal encoders produce bitmap4 + opaque or just opaque.
+                let offset = if args.count == nfs_opnum4_NFS4_OP_GETATTR {
+                    4 + 4 * u32::from_be_bytes(body.0[..4].try_into().unwrap()) as usize
+                } else {
+                    0
+                };
+                if body.0.len() > offset + 4 + VNFS_TRY_META_MAX as usize {
+                    return Err(nfsstat4_NFS4ERR_REP_TOO_BIG);
+                }
+                return Ok(0);
+            };
             op = std::mem::zeroed();
             op.argop = nfs_opnum4_NFS4_OP_OPEN;
             let open = &mut op.nfs_argop4_u.opopen;
@@ -126,7 +212,7 @@ pub(crate) unsafe fn execute_group(
             open.openhow.opentype = opentype4_OPEN4_NOCREATE;
             open.claim.claim = open_claim_type4_CLAIM_NULL;
             open.claim.open_claim4_u.file = component(leaf);
-            run(op, &mut current, &mut body)?;
+            run(export, op, &mut current, &mut body)?;
             let seq = u32::from_be_bytes(body.0[..4].try_into().unwrap());
             op.argop = nfs_opnum4_NFS4_OP_READ;
             op.nfs_argop4_u.opread = READ4args {
@@ -137,12 +223,22 @@ pub(crate) unsafe fn execute_group(
                 offset: 0,
                 count: args.count,
             };
-            run(op, &mut current, &mut body)?;
+            run(export, op, &mut current, &mut body)?;
             Ok::<_, nfsstat4>(seq)
         })()
     };
     outer.pending_recalls.append(&mut current.pending_recalls);
     let mut inner = result.err().unwrap_or(0);
+    if metadata {
+        outer.pending_getattr.append(&mut current.pending_getattr);
+        out.word(step + skipped);
+        out.word(inner);
+        out.word(args.count);
+        if inner == 0 {
+            out.0.extend_from_slice(&body.0);
+        }
+        return Ok(());
+    }
     let inline_read = result.is_ok() && body.0[..4] != [0; 4];
     if let (Some(handle), Some(key)) = (current.handle, current.state) {
         if let Ok(seq) = result {

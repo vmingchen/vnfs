@@ -1,4 +1,4 @@
-"""Run paired whole-file calls against a private test export, optionally delaying each RPC."""
+"""Run paired whole-file or metadata calls against a private test export, optionally delaying each RPC."""
 import argparse
 import os
 from pathlib import Path
@@ -32,7 +32,11 @@ class Relay(socketserver.StreamRequestHandler):
             for sock in (peer, self.request):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             while request := record(self.rfile):
-                time.sleep(self.server.delay)
+                # Long sleeps can overshoot by tens of milliseconds on an
+                # idle VM. Wake in short intervals against one absolute deadline.
+                deadline = time.monotonic() + self.server.delay
+                while (remaining := deadline - time.monotonic()) > 0:
+                    time.sleep(min(remaining, 0.001))
                 peer.sendall(request)
                 self.request.sendall(record(replies))
 
@@ -46,9 +50,11 @@ def run(args, misses, directory):
     elif args.pattern == "alternating":
         assert misses * 2 == args.paths
         mask = list("01" * misses)
+    parent = directory.joinpath(*(["d"] * (args.depth - 1)))
+    parent.mkdir(parents=True, exist_ok=True)
     for i, bit in enumerate(mask):
         if bit == "1":
-            (directory / f"file-{i}").write_bytes(bytes([i % 256]) * args.size)
+            (parent / f"file-{i}").write_bytes(bytes([i % 256]) * args.size)
     options = ["--try-group"]
     if args.state_dir:
         state = directory.parent / "state"
@@ -67,10 +73,10 @@ def run(args, misses, directory):
             host = "127.0.0.1:" + str(relay.server_address[1])
         print(f"{misses} misses", file=sys.stderr)
         rows = subprocess.check_output([args.bin / "examples/try_group", host, str(args.size),
-                                        str(args.samples), "".join(mask)], text=True,
+                                        str(args.samples), "".join(mask), args.mode, str(args.depth), str(server.pid)], text=True,
                                        env=dict(os.environ, VNFS_STATS="1"))
         for row in rows.splitlines():
-            print(args.paths, misses, args.size, args.pattern, args.seed, args.delay, int(args.state_dir), row, sep=",")
+            print(args.paths, misses, args.size, args.pattern, args.seed, args.delay, int(args.state_dir), row, args.mode, args.depth, sep=",")
         sys.stdout.flush()
     finally:
         server.terminate()
@@ -82,6 +88,8 @@ def run(args, misses, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["read", "type", "size", "stat", "full"], default="read")
+    parser.add_argument("--depth", type=int, choices=range(1, 30), default=1)
     parser.add_argument("--paths", type=int, default=128)
     parser.add_argument("--size", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=63)
@@ -93,7 +101,7 @@ if __name__ == "__main__":
     parser.add_argument("--pattern", choices=["random", "first", "last", "alternating"], default="random")
     parser.add_argument("--bin", type=Path, default=Path("target/release"))
     args = parser.parse_args()
-    print("paths,missing,size,pattern,seed,delay_ms,state_dir,pair,arm,ns,calls,ops,request_bytes,client_cpu_ns")
+    print("paths,missing,size,pattern,seed,delay_ms,state_dir,pair,arm,ns,calls,ops,request_bytes,client_cpu_ns,server_cpu_ns,tcp_bytes,mode,depth")
     if args.paths < 1 or args.samples < 1 or args.size < 0 or args.delay < 0:
         parser.error("positive paths and samples, nonnegative size and delay required")
     if any(p < 0 or p > 100 for p in args.percent):

@@ -1,4 +1,4 @@
-//! Optional whole-file read groups. Only the first chunk resolves a name.
+//! Optional metadata and whole-file read groups. Only the first chunk resolves a name.
 use super::*;
 use std::path::PathBuf;
 use vfsi_core::{FailureState, IoProgress, OpError, OpResult, StatusCode, internal::errors};
@@ -24,6 +24,43 @@ fn after_read(error: OpError, data: Vec<u8>, eof: bool) -> OpError {
     }
 }
 
+fn metadata_result(
+    reply: &CompoundRes,
+    index: usize,
+    recipe: u32,
+    last: u32,
+    attrs: &[u32],
+) -> OpResult<ReturnedAttrs> {
+    // SAFETY: the caller passes an outer success in a validated group wave.
+    let g = unsafe { reply.op(index).nfs_resop4_u.optry_group };
+    if g.version != VNFS_TRY_GROUP_V2 || g.recipe != recipe || !(1..=last).contains(&g.step) {
+        return Err(invalid());
+    }
+    if g.inner != 0 {
+        return Err(OpError::failed(failure(g.inner), None));
+    }
+    if g.step != last {
+        return Err(invalid());
+    }
+    for (i, word) in g.returned.map.iter().enumerate() {
+        let mut remaining = *word;
+        while remaining != 0 {
+            if !attrs.contains(&(i as u32 * 32 + remaining.trailing_zeros())) {
+                return Err(invalid());
+            }
+            remaining &= remaining - 1;
+        }
+    }
+    let len = g.payload.attrlist4_len as usize;
+    let bytes = if len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: validated v2 success owns the counted opaque until reply drop.
+        unsafe { std::slice::from_raw_parts(g.payload.attrlist4_val.cast::<u8>(), len) }.to_vec()
+    };
+    Ok((g.returned, bytes))
+}
+
 impl NfsClient {
     pub(crate) fn probe_try_group(&mut self) -> RpcResult<bool> {
         if self.minorversion() != 2 || self.session.max_cached_reply < 256 {
@@ -38,7 +75,7 @@ impl NfsClient {
         }
         // SAFETY: call_compound validated the successful TRY_GROUP discriminant.
         let g = unsafe { res.op(1).nfs_resop4_u.optry_group };
-        Ok(g.version == VNFS_TRY_GROUP_V1
+        if !(g.version == VNFS_TRY_GROUP_V1
             && g.step == 0
             && g.inner == 0
             && g.cleanup == 0
@@ -47,6 +84,144 @@ impl NfsClient {
             && g.state.other == [0; 12]
             && g.read.data.data_len == 0
             && g.read.eof == 0)
+        {
+            return Ok(false);
+        }
+        // A v1 peer decodes the same empty envelope and rejects its version.
+        let mut c = Compound::new();
+        c.tag(b"vnfs.try.v2");
+        c.metadata_group(&[], 0, &[]);
+        let res = self.call_compound(&mut c)?;
+        if res.nops() == 2 && res.op_status(1) == nfsstat4_NFS4ERR_NOTSUPP {
+            self.metadata_groups = false;
+            return Ok(true);
+        }
+        if res.nops() != 2 || res.status() != 0 {
+            return Ok(false);
+        }
+        // SAFETY: successful TRY_GROUP validated by call_compound.
+        let g = unsafe { res.op(1).nfs_resop4_u.optry_group };
+        self.metadata_groups =
+            g.version == VNFS_TRY_GROUP_V2 && g.step == 0 && g.inner == 0 && g.recipe == 0;
+        Ok(self.metadata_groups)
+    }
+
+    pub(crate) fn metadata_groups(&self) -> bool {
+        self.metadata_groups
+    }
+
+    // Empty slots use ordinary resolution. Handles, unrepresentable names and
+    // paths over the negotiated budget never enter a group.
+    pub(crate) fn try_metadata(
+        &mut self,
+        ops: &[PathGetattrOp],
+        recipe: u32,
+        rejected: &mut MetadataRejections,
+    ) -> Vec<Option<OpResult<ReturnedAttrs>>> {
+        rejected.0.clear();
+        let mut slots: Vec<_> = (0..ops.len()).map(|_| None).collect();
+        if !self.metadata_groups {
+            return slots;
+        }
+        // These paths start at PUTROOTFH. V2 encodes that root with zero
+        // bytes, avoiding a repeated opaque filehandle on every sibling.
+        let overhead = 20
+            + if recipe == nfs_opnum4_NFS4_OP_GETATTR {
+                16
+            } else {
+                0
+            };
+        let request = self.max_request_arg_bytes().saturating_sub(128);
+        let limit = self.max_ops.saturating_sub(1).min(
+            self.session
+                .max_cached_reply
+                .min(self.max_response_bytes)
+                .saturating_sub(256)
+                / (44 + VNFS_TRY_META_MAX as usize),
+        );
+        if limit == 0 {
+            return slots;
+        }
+        let mut next = 0;
+        while next < ops.len() {
+            let mut c = Compound::new();
+            c.tag(b"trymeta");
+            let mut left = request;
+            let mut wave = Vec::new();
+            while next < ops.len() && wave.len() < limit {
+                let index = next;
+                let op = &ops[index];
+                next += 1;
+                let FileRef::Path(path) = &op.file else {
+                    continue;
+                };
+                let name = path.strip_prefix(b"/").unwrap_or(path);
+                if name.is_empty() || name.len() > 4096 || name.contains(&0) {
+                    continue;
+                }
+                let mut depth = 0;
+                if name.split(|&b| b == b'/').any(|part| {
+                    depth += 1;
+                    part.is_empty() || part == b"." || part == b".." || depth > 29
+                }) {
+                    continue;
+                }
+                let size = overhead + name.len().next_multiple_of(4);
+                if size > request {
+                    continue;
+                }
+                if size > left {
+                    next = index;
+                    break;
+                }
+                left -= size;
+                c.metadata_group(name, recipe, &op.attrs);
+                wave.push((index, depth + 2));
+            }
+            if wave.is_empty() {
+                break;
+            }
+            let before = self.dispatch_count;
+            let reply = match self.call_compound_with_safety(&mut c, RequestSafety::ReadOnly) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    // Local session and size checks can reject an entire wave
+                    // before any of its operations reach the transport.
+                    let submitted: Vec<_> = if self.dispatch_count == before {
+                        Vec::new()
+                    } else {
+                        wave.iter().map(|&(index, _)| (index, 0, 0)).collect()
+                    };
+                    return completion::finish_slots(slots, &submitted, errors::from_rpc(e))
+                        .into_iter()
+                        .map(Some)
+                        .collect();
+                }
+            };
+            for (i, (index, last)) in wave.into_iter().enumerate() {
+                if i + 1 >= reply.nops() || reply.op_status(i + 1) != 0 {
+                    let status = reply.status();
+                    // finish_slots propagates the same status to every pending
+                    // input, including skipped paths and later waves.
+                    rejected.0.extend(slots.iter().map(Option::is_none));
+                    if i + 1 < reply.nops() {
+                        slots[index] = Some(Err(OpError::failed(failure(status), None)));
+                    }
+                    return completion::finish_slots(slots, &[], failure(status))
+                        .into_iter()
+                        .map(Some)
+                        .collect();
+                }
+                slots[index] = Some(metadata_result(
+                    &reply,
+                    i + 1,
+                    recipe,
+                    last,
+                    &ops[index].attrs,
+                ));
+            }
+        }
+        slots
     }
 
     // None requests ordinary resolution for links or a path that cannot fit.

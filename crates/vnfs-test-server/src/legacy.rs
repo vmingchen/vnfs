@@ -656,7 +656,7 @@ pub unsafe fn compound(
             .unwrap();
         let mut drop_reply = None;
         let mut pending_recalls = Vec::new();
-        let mut pending_getattr = None;
+        let mut pending_getattr = Vec::new();
         let mut response = if let Some(replay) = replay_key.and_then(|key| replies.get(key)) {
             Words(replay)
         } else {
@@ -764,7 +764,7 @@ pub unsafe fn compound(
             (*req).rq_msg.ru.RM_rmb.ru.RP_ar.ru.AR_results.where_ = (&raw mut response).cast();
             svc_sendreply(req);
         }
-        if let Some(getattr) = pending_getattr {
+        for getattr in pending_getattr {
             getattr.start();
         }
         for recall in pending_recalls {

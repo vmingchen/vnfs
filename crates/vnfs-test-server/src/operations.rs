@@ -576,6 +576,21 @@ fn encode_fsid(out: &mut Words, filesystem_id: (u64, u64), location: Option<&ref
     out.wide(minor);
 }
 
+fn check_referral(export: &Export, handle: Handle) -> Result<(), nfsstat4> {
+    if export.referrals
+        && export.file_type(handle).map_err(status)?.is_dir()
+        && referral::is_marker(
+            &export
+                .file(handle)
+                .and_then(File::metadata)
+                .map_err(status)?,
+        )
+    {
+        return Err(nfsstat4_NFS4ERR_MOVED);
+    }
+    Ok(())
+}
+
 fn referral_attrs(
     out: &mut Words,
     requested: bitmap4,
@@ -1424,6 +1439,7 @@ pub(crate) fn status(error: io::Error) -> nfsstat4 {
 #[derive(Default)]
 pub struct Current {
     group_owner: Option<u64>,
+    pub group_parent: Option<(Handle, Vec<u8>, Handle)>,
     retained_group_open: bool,
     pub pending_group_recovery: bool,
     pub peer: Option<std::net::IpAddr>,
@@ -1436,7 +1452,7 @@ pub struct Current {
     pub legacy_callback: Option<Arc<crate::legacy_callback::Channel>>,
     pub pending_offloads: Vec<Pending>,
     pub pending_recalls: Vec<Recall>,
-    pub pending_getattr: Option<Getattr>,
+    pub pending_getattr: Vec<Getattr>,
     saved: Option<(Handle, Option<StateKey>)>,
     state: Option<StateKey>,
 }
@@ -2058,17 +2074,7 @@ pub unsafe fn execute_shared(
             }
             nfs_opnum4_NFS4_OP_GETFH => {
                 let handle = current.handle()?;
-                if export.referrals
-                    && export.file_type(handle).map_err(status)?.is_dir()
-                    && referral::is_marker(
-                        &export
-                            .file(handle)
-                            .and_then(File::metadata)
-                            .map_err(status)?,
-                    )
-                {
-                    return Err(nfsstat4_NFS4ERR_MOVED);
-                }
+                check_referral(export, handle)?;
                 out.opaque(&export.wire_handle(handle).map_err(status)?)
             }
             nfs_opnum4_NFS4_OP_SAVEFH => current.saved = Some((current.handle()?, current.state)),

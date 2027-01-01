@@ -303,8 +303,8 @@ fn all_missing_and_all_present_use_identical_small_file_packing() {
 
 #[test]
 fn lost_data_reply_does_not_retry_by_path() {
-    // The first successful group is the probe.
-    let s = Server::start(&["--try-group", "--drop-reply-on", "TRY_GROUP:2"]);
+    // The first two groups probe v1 and v2.
+    let s = Server::start(&["--try-group", "--drop-reply-on", "TRY_GROUP:3"]);
     fs::write(s.path.join("a"), "ok").unwrap();
     let metrics = vfsi_nfs::telemetry::Telemetry::default();
     let c = FsClient::new(
@@ -499,6 +499,470 @@ fn continuations_bound_the_cohort_and_probe_eof_one_at_a_time() {
             let len = if index == 0 { budget - 3 } else { 1 };
             assert_eq!(prefix.data().unwrap(), &b"abc"[..len]);
             assert!(!prefix.eof());
+        }
+    }
+}
+
+use vfsi_core::{
+    Vfsi,
+    api::{Attributes, AttrsOptions},
+};
+
+#[test]
+fn metadata_misses_masks_and_duplicates_keep_indices() {
+    let s = Server::start_with_options(&["--try-group"], true);
+    fs::create_dir(s.path.join("d")).unwrap();
+    fs::write(s.path.join("d/a"), "hello").unwrap();
+    let c = s.client();
+    for fields in [
+        Attributes::empty(),
+        Attributes::SIZE,
+        Attributes::stat(),
+        Attributes::all(),
+    ] {
+        thread_compound_stats();
+        let rows = c
+            .vattrs_each(
+                &["absent", "d/a", "d/b", "d", "d/a", "missing"],
+                fields.into(),
+            )
+            .unwrap();
+        assert_eq!(thread_compound_stats().0, 1, "{rows:?}");
+        assert_eq!(rows.len(), 6);
+        for i in [0, 2, 5] {
+            assert_eq!(
+                rows[i].as_ref().unwrap_err().cause().kind(),
+                ErrorKind::NotFound
+            );
+        }
+        for i in [1, 4] {
+            let attr = rows[i].as_ref().unwrap();
+            assert!(attr.is_file());
+            assert_eq!(attr.len(), fields.contains(Attributes::SIZE).then_some(5));
+            assert_eq!(
+                attr.modified().is_some(),
+                fields.contains(Attributes::MTIME)
+            );
+        }
+        assert!(rows[3].as_ref().unwrap().is_dir());
+    }
+    thread_compound_stats();
+    let all = c.vattrs_each(&["absent"; 64], AttrsOptions::new()).unwrap();
+    assert!(
+        all.iter()
+            .all(|r| r.as_ref().unwrap_err().cause().kind() == ErrorKind::NotFound)
+    );
+    assert_eq!(thread_compound_stats().0, 1);
+}
+
+#[test]
+fn metadata_matches_ordinary_symlink_resolution() {
+    use std::os::unix::fs::symlink;
+    let s = Server::start(&["--try-group"]);
+    fs::create_dir(s.path.join("d")).unwrap();
+    fs::write(s.path.join("d/a"), "abc").unwrap();
+    symlink("d", s.path.join("parent")).unwrap();
+    symlink("d/a", s.path.join("link")).unwrap();
+    symlink("missing", s.path.join("dangling")).unwrap();
+    let c = s.client();
+    let plain = FsClient::new(NfsVecFs::builder(&s.host).connect().unwrap());
+    for follow in [false, true] {
+        let query = |client: &FsClient<NfsVecFs>| {
+            client
+                .vattrs_each(
+                    &[
+                        "link", "dangling", "parent/a", "d/a/", "d/a", "/", "d/a/sub",
+                    ],
+                    AttrsOptions::new().with_follow_final_symlink(follow),
+                )
+                .unwrap()
+                .into_iter()
+                .map(|r| {
+                    r.map(|a| (a.file_type(), a.len()))
+                        .map_err(|e| e.cause().kind())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(query(&c), query(&plain));
+    }
+}
+
+#[test]
+fn metadata_readlink_and_statfs_preserve_fallbacks() {
+    use std::os::unix::fs::symlink;
+    let s = Server::start(&["--try-group"]);
+    fs::create_dir(s.path.join("d")).unwrap();
+    fs::write(s.path.join("d/a"), "abc").unwrap();
+    symlink("d", s.path.join("p")).unwrap();
+    symlink("a", s.path.join("d/link")).unwrap();
+    symlink("absent", s.path.join("d/bad")).unwrap();
+    let c = s.client();
+    thread_compound_stats();
+    let links = c
+        .vread_link_each(&["d/link", "d/missing", "d/bad", "d/link"])
+        .unwrap();
+    assert_eq!(thread_compound_stats().0, 1, "{links:?}");
+    assert_eq!(links[0].as_ref().unwrap().to_str(), Some("a"));
+    assert_eq!(
+        links[1].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(links[2].as_ref().unwrap().to_str(), Some("absent"));
+    assert!(links[3].is_ok());
+    thread_compound_stats();
+    let stats = c
+        .vfilesystem_stats_each(&["d/a", "missing", "d", "d/a"])
+        .unwrap();
+    assert_eq!(thread_compound_stats().0, 1, "{stats:?}");
+    assert!(stats[0].as_ref().unwrap().total_bytes().is_some());
+    assert_eq!(
+        stats[1].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+    assert!(stats[2].is_ok() && stats[3].is_ok());
+    let plain = FsClient::new(NfsVecFs::builder(&s.host).connect().unwrap());
+    let paths = ["p/link", "d/bad", "d/link/", "p/a", "d/a", "/", "d/link"];
+    let query = |client: &FsClient<NfsVecFs>| {
+        (
+            client
+                .vread_link_each(&paths)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.map_err(|e| e.cause().kind()))
+                .collect::<Vec<_>>(),
+            client
+                .vfilesystem_stats_each(&paths)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.map(|s| s.total_bytes()).map_err(|e| e.cause().kind()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(query(&c), query(&plain));
+}
+
+#[test]
+fn metadata_replay_with_mixed_groups_and_ledger() {
+    let mut s =
+        Server::start_with_options(&["--try-group", "--drop-reply-on", "TRY_GROUP:1"], true);
+    run_wire_test(&s, "metadata");
+    s.restart();
+    let client = FsClient::new(NfsVecFs::builder(&s.host).connect().unwrap());
+    assert_eq!(client.vread(&["a"]).unwrap()[0], b"replacement");
+}
+
+#[test]
+fn metadata_v1_peer_falls_back_without_disabling_group_reads() {
+    let s = Server::start(&["--try-group", "--fail-on", "TRY_GROUP:2:NOTSUPP"]);
+    fs::write(s.path.join("a"), "abc").unwrap();
+    let c = s.client();
+    thread_compound_stats();
+    let attrs = c
+        .vattrs_each(&["absent", "a"], AttrsOptions::new())
+        .unwrap();
+    assert_eq!(
+        attrs[0].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(attrs[1].as_ref().unwrap().len(), Some(3));
+    assert_eq!(thread_compound_stats().0, 2);
+    thread_compound_stats();
+    assert!(c.vread_each(&["absent", "a"]).unwrap()[1].is_ok());
+    assert_eq!(thread_compound_stats().0, 1);
+}
+
+#[test]
+fn metadata_lookup_access_failure_is_local() {
+    let s = Server::start(&["--try-group", "--fail-on", "LOOKUP:2:ACCESS"]);
+    fs::write(s.path.join("a"), "abc").unwrap();
+    let c = s.client();
+    thread_compound_stats();
+    let attrs = c.vattrs_each(&["a"; 3], AttrsOptions::new()).unwrap();
+    assert!(attrs[0].is_ok() && attrs[2].is_ok(), "{attrs:?}");
+    assert_eq!(
+        attrs[1].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(thread_compound_stats().0, 1);
+}
+
+#[test]
+fn metadata_reconnect_and_wave_boundaries() {
+    let s = Server::start(&["--try-group", "--lease-seconds", "1"]);
+    let c = s.client();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let attrs = c.vattrs_each(&["absent"; 5], AttrsOptions::new()).unwrap();
+    assert!(
+        attrs
+            .iter()
+            .all(|a| a.as_ref().unwrap_err().cause().kind() == ErrorKind::NotFound),
+        "{attrs:?}"
+    );
+    thread_compound_stats();
+    let attrs = c
+        .vattrs_each(&["absent"; 256], AttrsOptions::new())
+        .unwrap();
+    assert_eq!(attrs.len(), 256);
+    assert!(
+        attrs
+            .iter()
+            .all(|a| a.as_ref().unwrap_err().cause().kind() == ErrorKind::NotFound)
+    );
+    assert_eq!(thread_compound_stats().0, 2);
+}
+
+#[test]
+fn metadata_failed_parent_is_not_shared_and_success_is_scoped_to_one_compound() {
+    let s = Server::start(&["--try-group", "--fail-on", "LOOKUP:1:ACCESS"]);
+    fs::create_dir(s.path.join("dir")).unwrap();
+    fs::write(s.path.join("dir/a"), "old").unwrap();
+    let c = s.client();
+    thread_compound_stats();
+    let rows = c
+        .vattrs_each(
+            &["dir/a", "dir/a", "dir/missing", "dir/a"],
+            AttrsOptions::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        rows[0].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(rows[1].as_ref().unwrap().len(), Some(3));
+    assert_eq!(
+        rows[2].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(rows[3].as_ref().unwrap().len(), Some(3));
+    assert_eq!(thread_compound_stats().0, 1);
+    fs::rename(s.path.join("dir"), s.path.join("old")).unwrap();
+    fs::create_dir(s.path.join("dir")).unwrap();
+    fs::write(s.path.join("dir/a"), "replacement").unwrap();
+    assert_eq!(c.vattrs(&["dir/a"]).unwrap()[0].len(), Some(11));
+}
+
+#[test]
+fn metadata_splits_request_and_falls_back_only_for_ineligible_paths() {
+    let s = Server::start(&["--try-group"]);
+    let deep = "d/".repeat(29);
+    fs::create_dir_all(s.path.join(&deep)).unwrap();
+    let deep = format!("{deep}leaf");
+    fs::write(s.path.join(&deep), "abc").unwrap();
+    fs::write(s.path.join("leaf"), "x").unwrap();
+    let mut backend = NfsVecFs::builder(&s.host)
+        .experimental_try_group(true)
+        .connect()
+        .unwrap();
+    backend.set_max_compound_bytes(4096);
+    let c = FsClient::new(backend);
+    let mut paths = vec!["missing"; 128];
+    paths[0] = "leaf";
+    paths[59] = &deep;
+    paths[127] = "leaf";
+    thread_compound_stats();
+    let rows = c.vattrs_each(&paths, AttrsOptions::new()).unwrap();
+    assert_eq!(rows.len(), 128);
+    for (i, row) in rows.into_iter().enumerate() {
+        match i {
+            0 | 127 => assert_eq!(row.unwrap().len(), Some(1)),
+            59 => assert_eq!(row.unwrap().len(), Some(3)),
+            _ => assert_eq!(row.unwrap_err().cause().kind(), ErrorKind::NotFound),
+        }
+    }
+    assert_eq!(thread_compound_stats().0, 3);
+}
+
+#[test]
+fn metadata_outer_rejection_preserves_prefix_and_unattempted_suffix() {
+    use nfsv41_sys::*;
+    use vfsi_core::FailureState;
+    // The first two groups are version probes. Reject the second data group.
+    for (name, status) in [
+        ("IO", nfsstat4_NFS4ERR_IO),
+        ("INVAL", nfsstat4_NFS4ERR_INVAL),
+        ("SYMLINK", nfsstat4_NFS4ERR_SYMLINK),
+        ("REQ_TOO_BIG", nfsstat4_NFS4ERR_REQ_TOO_BIG),
+        ("TOO_MANY_OPS", nfsstat4_NFS4ERR_TOO_MANY_OPS),
+    ] {
+        let s = Server::start(&["--try-group", "--fail-on", &format!("TRY_GROUP:4:{name}")]);
+        fs::write(s.path.join("a"), "abc").unwrap();
+        let c = s.client();
+        thread_compound_stats();
+        let rows = c.vattrs_each(&["a"; 3], AttrsOptions::new()).unwrap();
+        assert_eq!(rows[0].as_ref().unwrap().len(), Some(3));
+        for (row, state) in rows[1..]
+            .iter()
+            .zip([FailureState::Failed, FailureState::NotAttempted])
+        {
+            let error = row.as_ref().unwrap_err();
+            assert_eq!(error.state(), state);
+            assert_eq!(
+                vfsi_nfs::native_status(error.cause()),
+                Some(vfsi_core::StatusCode::Nfs(status))
+            );
+        }
+        assert_eq!(thread_compound_stats().0, 1);
+    }
+}
+
+#[test]
+fn metadata_only_retries_inner_symlink_in_a_rejected_batch() {
+    // A real ancestor symlink and an outer rejection carry the same status.
+    let s = Server::start(&["--try-group", "--fail-on", "TRY_GROUP:4:SYMLINK"]);
+    fs::create_dir(s.path.join("d")).unwrap();
+    fs::write(s.path.join("d/a"), "abc").unwrap();
+    std::os::unix::fs::symlink("d", s.path.join("parent")).unwrap();
+    let c = s.client();
+    let rows = c
+        .vattrs_each(&["parent/a", "d/a", "d/a"], AttrsOptions::new())
+        .unwrap();
+    assert_eq!(rows[0].as_ref().unwrap().len(), Some(3));
+    assert_eq!(
+        rows[1].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::Failed
+    );
+    assert_eq!(
+        rows[2].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::NotAttempted
+    );
+}
+
+#[test]
+fn metadata_outer_symlink_does_not_trigger_path_resolution() {
+    for links in [true, false] {
+        let s = Server::start(&["--try-group", "--fail-on", "TRY_GROUP:3:SYMLINK"]);
+        std::os::unix::fs::symlink("target", s.path.join("link")).unwrap();
+        let c = s.client();
+        thread_compound_stats();
+        let error = if links {
+            c.vread_link_each(&["link"]).unwrap().remove(0).unwrap_err()
+        } else {
+            c.vfilesystem_stats_each(&["link"])
+                .unwrap()
+                .remove(0)
+                .unwrap_err()
+        };
+        assert_eq!(error.state(), vfsi_core::FailureState::Failed);
+        assert_eq!(
+            vfsi_nfs::native_status(error.cause()),
+            Some(vfsi_core::StatusCode::Nfs(
+                nfsv41_sys::nfsstat4_NFS4ERR_SYMLINK
+            ))
+        );
+        assert_eq!(thread_compound_stats().0, 1);
+    }
+}
+
+#[test]
+fn metadata_regression_local_errors_survive_outer_failure() {
+    use vfsi_core::FailureState;
+    for links in [true, false] {
+        let s = Server::start(&["--try-group", "--fail-on", "TRY_GROUP:3:IO"]);
+        let c = s.client();
+        let errors: Vec<_> = if links {
+            c.vread_link_each(&["bad/.", "link", "bad\0name"])
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap_err)
+                .collect()
+        } else {
+            c.vfilesystem_stats_each(&["bad\0name", "file", "bad\0name"])
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap_err)
+                .collect()
+        };
+        assert_eq!(errors[0].state(), FailureState::NotAttempted);
+        assert_eq!(
+            errors[0].cause().kind(),
+            if links {
+                ErrorKind::NotADirectory
+            } else {
+                ErrorKind::InvalidInput
+            }
+        );
+        assert_eq!(errors[1].state(), FailureState::Failed);
+        assert_eq!(
+            vfsi_nfs::native_status(errors[1].cause()),
+            Some(vfsi_core::StatusCode::Nfs(nfsv41_sys::nfsstat4_NFS4ERR_IO))
+        );
+        assert_eq!(errors[2].cause().kind(), ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn metadata_regression_poisoned_session_is_not_attempted() {
+    use vfsi_core::FailureState;
+    let s = Server::start(&["--try-group", "--drop-reply-on", "TRY_GROUP:3"]);
+    let metrics = vfsi_nfs::telemetry::Telemetry::default();
+    let c = FsClient::new(
+        NfsVecFs::builder(&s.host)
+            .experimental_try_group(true)
+            .telemetry(metrics.clone())
+            .auto_reconnect(false)
+            .request_timeout(std::time::Duration::from_secs(1))
+            .connect()
+            .unwrap(),
+    );
+    let lost = c.vread_link_each(&["link"]).unwrap();
+    assert_eq!(lost[0].as_ref().unwrap_err().state(), FailureState::Unknown);
+    let links = c.vread_link_each(&["link", "missing"]).unwrap();
+    let stats = c.vfilesystem_stats_each(&["file", "missing"]).unwrap();
+    assert_eq!(metrics.snapshot().calls, 1);
+    for err in links
+        .into_iter()
+        .map(Result::unwrap_err)
+        .chain(stats.into_iter().map(Result::unwrap_err))
+    {
+        assert_eq!(err.state(), FailureState::NotAttempted);
+        assert!(vfsi_nfs::transport_kind(err.cause()).is_some());
+    }
+}
+
+#[test]
+fn metadata_regression_referrals_stop_resolution() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let s = Server::start(&["--try-group", "--referrals"]);
+    fs::create_dir(s.path.join("marker")).unwrap();
+    fs::set_permissions(s.path.join("marker"), fs::Permissions::from_mode(0o1600)).unwrap();
+    symlink("target", s.path.join("link")).unwrap();
+    let paths = ["marker", "marker/a", "marker/b", "link"];
+    let moved = Some(vfsi_core::StatusCode::Nfs(
+        nfsv41_sys::nfsstat4_NFS4ERR_MOVED,
+    ));
+    for grouped in [false, true] {
+        let c = FsClient::new(
+            NfsVecFs::builder(&s.host)
+                .experimental_try_group(grouped)
+                .connect()
+                .unwrap(),
+        );
+        let stats = c.vfilesystem_stats_each(&paths).unwrap();
+        let links = c.vread_link_each(&paths).unwrap();
+        for i in 0..3 {
+            assert_eq!(
+                vfsi_nfs::native_status(links[i].as_ref().unwrap_err().cause()),
+                moved,
+                "readlink {i} grouped={grouped}"
+            );
+            assert_eq!(
+                vfsi_nfs::native_status(stats[i].as_ref().unwrap_err().cause()),
+                moved,
+                "statfs {i} grouped={grouped}"
+            );
+        }
+        assert_eq!(links[3].as_ref().unwrap().to_str(), Some("target"));
+        if grouped {
+            let attrs = c
+                .vattrs_each(&paths, AttrsOptions::new().with_follow_final_symlink(false))
+                .unwrap();
+            for row in &attrs[..3] {
+                assert_eq!(
+                    vfsi_nfs::native_status(row.as_ref().unwrap_err().cause()),
+                    moved
+                );
+            }
+            assert!(attrs[3].is_ok());
         }
     }
 }

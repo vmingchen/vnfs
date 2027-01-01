@@ -158,7 +158,7 @@ impl NfsConnectOptions {
         Ok(())
     }
 
-    /// Require experimental TRY_GROUP for independent whole-file reads on a trusted v4.2 peer.
+    /// Require TRY_GROUP reads and negotiate optional grouped metadata on a trusted v4.2 peer.
     pub fn with_experimental_try_group(mut self, enabled: bool) -> Self {
         self.flags.set_try_group(enabled);
         self
@@ -278,7 +278,7 @@ impl NfsClientBuilder {
         self
     }
 
-    /// Require private TRY_GROUP v1 (129). Only use with explicitly configured peers.
+    /// Require private TRY_GROUP v1 (129) and use v2 metadata when supported. Only use with explicitly configured peers.
     pub fn experimental_try_group(mut self, enabled: bool) -> Self {
         self.options = self.options.with_experimental_try_group(enabled);
         self

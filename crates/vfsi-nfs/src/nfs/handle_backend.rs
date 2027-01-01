@@ -129,20 +129,65 @@ impl HandleBackend for NfsVecFs {
         }
         // Resolution performs protocol I/O. Its failure must remain in slots,
         // never escape as a pre-dispatch outer rejection.
-        let refs: Vec<_> = files.iter().collect();
-        let resolved = match self.resolve_files_nfs(&refs, true) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                return Ok(vfsi_core::internal::errors::fanout(error, files.len())
-                    .map(|error| Err(OpError::unknown(error, None)))
-                    .collect());
-            }
+        let read_only = self.read_only;
+        let decode = |(bitmap, bytes): crate::client::ReturnedAttrs| {
+            decode_filesystem_stats(bitmap, &bytes)
+                .map(|stats| {
+                    if read_only {
+                        stats.with_read_only(Some(true))
+                    } else {
+                        stats
+                    }
+                })
+                .map_err(|error| OpError::failed(error, None))
         };
         let mut output: Vec<Option<vfsi_core::OpResult<FilesystemStats>>> =
             (0..files.len()).map(|_| None).collect();
+        if self.nfs.metadata_groups() {
+            let mut attrs = filesystem_attributes();
+            attrs.insert(0, FATTR4_TYPE);
+            for (index, row) in self
+                .grouped_paths(files, nfs_opnum4_NFS4_OP_GETATTR, &attrs)
+                .into_iter()
+                .enumerate()
+            {
+                output[index] = match row {
+                    Some(Ok((mut bitmap, mut bytes))) => {
+                        // TYPE is the first requested field. Follow final links
+                        // through the ordinary resolver, including dangling ones.
+                        if bitmap.map[0] & (1 << FATTR4_TYPE) == 0 || bytes.len() < 4 {
+                            Some(Err(OpError::unknown(
+                                vfsi_core::internal::errors::invalid_reply("missing STATFS type"),
+                                None,
+                            )))
+                        } else if bytes[..4] == nfs_ftype4_NF4LNK.to_be_bytes() {
+                            None
+                        } else {
+                            bitmap.map[0] &= !(1 << FATTR4_TYPE);
+                            bytes.drain(..4);
+                            Some(decode((bitmap, bytes)))
+                        }
+                    }
+                    Some(Err(e)) => Some(Err(e)),
+                    None => None,
+                }
+            }
+        }
+        let pending: Vec<_> = output
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.is_none().then_some(i))
+            .collect();
+        let refs: Vec<_> = pending.iter().map(|&i| &files[i]).collect();
+        let resolved = match self.resolve_files_nfs(&refs, true) {
+            Ok(resolved) => resolved,
+            Err(error) => vfsi_core::internal::errors::fanout(error, pending.len())
+                .map(|error| Err(OpError::unknown(error, None)))
+                .collect(),
+        };
         let mut indices = Vec::with_capacity(files.len());
         let mut ops = Vec::with_capacity(files.len());
-        for (index, result) in resolved.into_iter().enumerate() {
+        for (index, result) in pending.into_iter().zip(resolved) {
             match result {
                 Ok((_, kind))
                     if kind != nfs_ftype4_NF4DIR
@@ -168,17 +213,7 @@ impl HandleBackend for NfsVecFs {
         match self.nfs.getattr_many_with_bitmap(&ops) {
             Ok(results) => {
                 for (index, result) in indices.into_iter().zip(results) {
-                    output[index] = Some(result.and_then(|(bitmap, bytes)| {
-                        decode_filesystem_stats(bitmap, &bytes)
-                            .map(|stats| {
-                                if self.read_only {
-                                    stats.with_read_only(Some(true))
-                                } else {
-                                    stats
-                                }
-                            })
-                            .map_err(|error| OpError::failed(error, None))
-                    }));
+                    output[index] = Some(result.and_then(decode));
                 }
             }
             Err(error) => {

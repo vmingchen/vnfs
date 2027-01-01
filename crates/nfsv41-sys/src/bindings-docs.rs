@@ -10651,10 +10651,11 @@ pub struct TRY_GROUP4args {
     pub root: nfs_fh4,
     pub path: utf8string,
     pub count: count4,
+    pub request: bitmap4,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of TRY_GROUP4args"][::std::mem::size_of::<TRY_GROUP4args>() - 48usize];
+    ["Size of TRY_GROUP4args"][::std::mem::size_of::<TRY_GROUP4args>() - 64usize];
     ["Alignment of TRY_GROUP4args"][::std::mem::align_of::<TRY_GROUP4args>() - 8usize];
     ["Offset of field: TRY_GROUP4args::version"]
         [::std::mem::offset_of!(TRY_GROUP4args, version) - 0usize];
@@ -10664,6 +10665,8 @@ const _: () = {
         [::std::mem::offset_of!(TRY_GROUP4args, path) - 24usize];
     ["Offset of field: TRY_GROUP4args::count"]
         [::std::mem::offset_of!(TRY_GROUP4args, count) - 40usize];
+    ["Offset of field: TRY_GROUP4args::request"]
+        [::std::mem::offset_of!(TRY_GROUP4args, request) - 44usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -10676,10 +10679,13 @@ pub struct TRY_GROUP4res {
     pub retained: nfs_fh4,
     pub state: stateid4,
     pub read: READ4resok,
+    pub recipe: u32,
+    pub returned: bitmap4,
+    pub payload: attrlist4,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of TRY_GROUP4res"][::std::mem::size_of::<TRY_GROUP4res>() - 80usize];
+    ["Size of TRY_GROUP4res"][::std::mem::size_of::<TRY_GROUP4res>() - 120usize];
     ["Alignment of TRY_GROUP4res"][::std::mem::align_of::<TRY_GROUP4res>() - 8usize];
     ["Offset of field: TRY_GROUP4res::status"]
         [::std::mem::offset_of!(TRY_GROUP4res, status) - 0usize];
@@ -10695,6 +10701,12 @@ const _: () = {
     ["Offset of field: TRY_GROUP4res::state"]
         [::std::mem::offset_of!(TRY_GROUP4res, state) - 40usize];
     ["Offset of field: TRY_GROUP4res::read"][::std::mem::offset_of!(TRY_GROUP4res, read) - 56usize];
+    ["Offset of field: TRY_GROUP4res::recipe"]
+        [::std::mem::offset_of!(TRY_GROUP4res, recipe) - 80usize];
+    ["Offset of field: TRY_GROUP4res::returned"]
+        [::std::mem::offset_of!(TRY_GROUP4res, returned) - 84usize];
+    ["Offset of field: TRY_GROUP4res::payload"]
+        [::std::mem::offset_of!(TRY_GROUP4res, payload) - 104usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -14672,6 +14684,8 @@ pub const VNFS_RENAME_EXCHANGE: u32 = 2;
 pub const VNFS_RENAME_MATCH: u32 = 4;
 pub const VNFS_RENAME_PROBE_V1: u32 = 1447952385;
 pub const VNFS_TRY_GROUP_V1: u32 = 1447952641;
+pub const VNFS_TRY_GROUP_V2: u32 = 1447952642;
+pub const VNFS_TRY_META_MAX: u32 = 4096;
 pub const nfs_opnum4_NFS4_OP_TRY_GROUP: nfs_opnum4 = 129;
 pub const nfs_opnum4_NFS4_OP_RENAME2: nfs_opnum4 = 128;
 pub const nfs_opnum4_NFS4_OP_ILLEGAL: nfs_opnum4 = 10044;

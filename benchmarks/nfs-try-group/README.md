@@ -1,4 +1,4 @@
-# Independent whole-file reads over NFSv4.2
+# Independent reads and metadata over NFSv4.2
 
 Measure `vread_each` on a disposable export served by `vnfs-test-server --try-group`.
 See the [private protocol](../../docs/NFS_EXTENSIONS.md#try_group-v1) for compatibility
@@ -15,15 +15,15 @@ python3 benchmarks/nfs-try-group/run.py --paths 8 --size 1200000 --percent 0 50 
 python3 benchmarks/nfs-try-group/run.py --delay 10 > "$out/relay.csv"
 ```
 
-Each case uses three established sessions and the same warm files, ordered
+Each whole-file case uses three established sessions and the same warm files, ordered
 paths, server options and read limits. The standard client uses the default
 whole-file implementation. The phased control explicitly disables merged
 I/O. Both pin ordinary whole-file opens. The grouped client enables
 `experimental_try_group(true)`. The harness rotates arm order, discards
 two warmups per arm, times the synchronous call, then verifies every byte
 and missing-file error. Connection times go to stderr. `VNFS_STATS=1`
-counts encoded COMPOUND argument bytes. CPU time is client process time.
-The harness does not measure total network bytes, server CPU or peak state.
+counts encoded COMPOUND argument bytes. The current Linux driver measures client and server process CPU time.
+It samples Linux TCP_INFO bytes acknowledged and received outside the timed call. These include RPC framing and exclude network headers. It does not measure peak state.
 
 ## Loopback results
 
@@ -167,3 +167,80 @@ misses, the standard and grouped medians were 2,386.117 ms and 17.288 ms
 (74 and one compounds). The grouped p95 was 87.004 ms. Treat these as
 evidence of sensitivity to extra round trips. Use direct loopback numbers
 for comparisons on this VM. Results do not establish WAN performance.
+
+## Metadata
+
+Use the same release build as above. `--mode stat` benchmarks
+`vattrs_each` with its normal stat mask. The other metadata modes are
+`type` (only the mandatory object type), `size` (type and size) and
+`full` (all portable fields). Two established clients alternate order.
+Each sample verifies row count, missing errors, file type and size when
+requested. The default `read` mode retains the phased comparison.
+`--depth` includes the leaf, so depth 16 uses 15 shared directories.
+
+```sh
+out=$(mktemp -d /tmp/vnfs-metadata.XXXXXX)
+for state in off on; do
+    option=
+    if [ "$state" = on ]; then option=--state-dir; fi
+    python3 benchmarks/nfs-try-group/run.py --mode stat --paths 64 \
+        --percent 0 10 50 90 100 --samples 30 $option > "$out/stat-$state.csv"
+    python3 benchmarks/nfs-try-group/summarize.py < "$out/stat-$state.csv"
+    python3 benchmarks/nfs-try-group/run.py --mode stat --depth 16 --paths 256 \
+        --percent 0 50 --samples 20 $option > "$out/deep-$state.csv"
+    python3 benchmarks/nfs-try-group/run.py --mode stat --paths 16 --delay 10 \
+        --percent 0 10 50 90 100 --samples 16 $option > "$out/relay-$state.csv"
+done
+```
+
+### GETATTR results
+
+Linux loopback, 64 sibling paths, random misses with seed 63, 30 paired
+samples per case. Times are p50 / p95 milliseconds per vector. Speedup is
+the median of the paired latency ratios. RPC counts are standard / grouped.
+
+| State dir | Missing | RPCs | Standard ms | Grouped ms | Speedup |
+|---|---:|---:|---:|---:|---:|
+| off | 0 | 3 / 1 | 0.451 / 0.557 | 0.214 / 0.379 | 2.09× |
+| off | 6 | 7 / 1 | 0.968 / 1.165 | 0.234 / 0.323 | 4.17× |
+| off | 32 | 33 / 1 | 4.100 / 4.628 | 0.221 / 0.367 | 18.88× |
+| off | 58 | 58 / 1 | 6.998 / 7.519 | 0.204 / 0.317 | 34.13× |
+| off | 64 | 64 / 1 | 7.661 / 8.281 | 0.189 / 0.256 | 39.70× |
+| on | 0 | 3 / 1 | 0.416 / 0.563 | 0.209 / 0.318 | 2.06× |
+| on | 6 | 7 / 1 | 0.967 / 1.133 | 0.217 / 0.287 | 4.30× |
+| on | 32 | 33 / 1 | 4.078 / 4.552 | 0.213 / 0.299 | 18.44× |
+| on | 58 | 58 / 1 | 7.080 / 7.388 | 0.191 / 0.293 | 36.52× |
+| on | 64 | 64 / 1 | 7.633 / 8.180 | 0.188 / 0.305 | 40.82× |
+
+At 50% misses without a state directory, throughput increased from about
+15,600 to 290,000 paths/s. Median server CPU fell from 1,081 to 92 µs
+and TCP payload from 35,540 to 6,256 bytes. With recovery enabled the
+corresponding CPU times were 1,091 and 104 µs. TCP bytes were unchanged.
+The type, size and full masks at 50% misses gave 18.54×, 17.75× and
+15.84× without recovery and 19.88×, 17.90× and 17.31× with it (25 pairs).
+
+The batch sweep covered 1, 16, 64, 256 and 1,024 paths. For all-present
+singletons and 16-path calls both clients sent one RPC and paired ratios
+ranged from 0.99× to 1.05× (150 pairs). At 1,024 paths and 50% misses,
+RPCs fell from 513 to five with either configuration (10 pairs).
+Separate sweeps varied depth (1, 4 and 16) and added 1 or 10 ms per RPC
+through the loopback relay. At 16 paths and 50% misses, nine RPCs became
+one. With 10 ms added, median times fell from 91.97 to 10.23 ms without
+recovery and 91.94 to 10.24 ms with it. Both clients took about 10.2 ms
+for 16 hits. The relay checks an absolute deadline at most 1 ms apart
+because a single long sleep substantially overshot on this VM.
+
+### Optimizations and read regression checks
+
+- Repeating the entire parent walk made 256 hits at depth 16 take
+  2.69 ms grouped versus 2.10 ms standard. Sharing an already resolved
+  parent within adjacent groups brought the final grouped time to 0.59 ms
+  without recovery and 0.61 ms with recovery. Leaf lookups stay independent.
+- Encoding PUTROOTFH as an empty root saved 56 bytes per path on this
+  export. A grouped 64-hit call fell from 11,760 to 8,176 TCP payload bytes.
+- Compared with the preceding v1 implementation in separate 60-sample
+  runs, median grouped read time changed by −5.0% to +4.4% over 128 ×
+  4 KiB and 8 × 1,200,000 bytes, 0% and 50% misses, both state modes.
+  All-present large reads took 3.525 ms versus 3.523 ms previously without
+  recovery and 3.424 ms versus 3.587 ms with it. These local measurements
+  exclude setup, including the additional v2 probe.

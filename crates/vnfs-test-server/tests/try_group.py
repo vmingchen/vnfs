@@ -29,7 +29,7 @@ if case == "reclaim-mixed":
     locking.close_file(other, fh, locking.open_file(other))
     sys.exit(0)
 
-client = Client(2)
+client = Client(2, reply_limits=(65536, 32768), max_ops=16) if case == "metadata" else Client(2)
 result = client.call(words(PUTROOTFH), words(GETFH))
 expect_op(result, PUTROOTFH)
 expect_op(result, GETFH)
@@ -48,6 +48,48 @@ def retained(reply, count):
     check(len(fh) == 56 and reply.read(4) == words(0), "expected retained OPEN")
     check(reply.read(4 + count) == opaque(b"x" * count), "wrong READ payload")
     return words(PUTFH) + opaque(fh), words(CLOSE, 1) + state
+
+
+if case == "metadata":
+    version = 0x564E0102
+    get, link = 9, 27
+
+    def meta(name, recipe=get, mask=16):
+        return group(name, recipe, version) + (words(1, mask) if recipe == get else b"")
+
+    file = export / "a"
+    file.write_bytes(b"old")
+    (export / "link").symlink_to("a")
+    ledger = export.parent / "state" / "state.json"
+    with ledger.open() as original:
+        reply = client.call(words(PUTROOTFH), words(32), meta(b"a"), meta(b"none"),
+                            meta(b"a", mask=2), meta(b"link", link), group(b"a", 8),
+                            words(GETFH), words(31), words(GETFH),
+                            before_replay=lambda: file.write_bytes(b"replacement"))
+        expect_op(reply, PUTROOTFH)
+        expect_op(reply, 32)
+        for expected in [(version, 3, 0, get, 1, 16, 8, 0, 3),
+                         (version, 2, 2, get),
+                         (version, 3, 0, get, 1, 2, 4, 1),
+                         (version, 3, 0, link, 1, 0x61000000)]:
+            expect_op(reply, GROUP)
+            check(read_words(reply, len(expected)) == expected, "bad metadata replay")
+        expect_op(reply, GROUP)
+        check(read_words(reply, 10) == (VERSION, 4, 0, 0, 0, 0, 0, 0, 0, 1),
+              "mixed read group state")
+        check(reply.read(8) == opaque(b"old"), "read group lost cached payload")
+        for op in (GETFH, 31, GETFH):
+            expect_op(reply, op)
+            if op == GETFH:
+                check(reply.read(len(opaque(root))) == opaque(root), "outer handle changed")
+        check(not reply.read(), "unexpected suffix")
+        check(os.path.samefile(ledger, original.fileno()), "metadata rewrote ledger")
+    for groups, status in [([meta(b"a", 38)], 22), ([meta(b"a")] * 8, 10067)]:
+        client.sequence += 1
+        reply = client.send(client.request(0, client.sequence, *groups), 2, expected_status=status)
+        client.expect_sequence(reply, 0, client.sequence)
+        check(reply.read() == words(GROUP, status), "bad metadata run accepted")
+    sys.exit(0)
 
 
 if case in ("seed-groups", "seed-mixed"):

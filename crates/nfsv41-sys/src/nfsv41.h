@@ -1669,13 +1669,16 @@ extern "C" {
 	};
 	typedef struct READ4res READ4res;
 
-	/* Private fixed, non-recursive read group. See docs/NFS_EXTENSIONS.md. */
+	/* Private fixed, non-recursive read and metadata groups. See docs/NFS_EXTENSIONS.md. */
 	#define VNFS_TRY_GROUP_V1 0x564e0101U
+	#define VNFS_TRY_GROUP_V2 0x564e0102U
+	#define VNFS_TRY_META_MAX 4096U
 	typedef struct TRY_GROUP4args {
 		uint32_t version;
 		nfs_fh4 root;
 		utf8string path;
-		count4 count;
+		count4 count; /* v1 byte count or v2 terminal opcode (0 probes) */
+		bitmap4 request; /* v2 GETATTR */
 	} TRY_GROUP4args;
 
 	typedef struct TRY_GROUP4res {
@@ -1687,6 +1690,9 @@ extern "C" {
 		nfs_fh4 retained;
 		stateid4 state;
 		READ4resok read;
+		uint32_t recipe;
+		bitmap4 returned;
+		attrlist4 payload;
 	} TRY_GROUP4res;
 
 	struct READDIR4args {
@@ -8729,7 +8735,9 @@ extern "C" {
 			    !xdr_nfs_fh4(xdrs, &g->root) ||
 			    !inline_xdr_bytes(xdrs, (char **)&g->path.utf8string_val,
 					      &g->path.utf8string_len, 4096) ||
-			    !xdr_count4(xdrs, &g->count))
+			    !xdr_count4(xdrs, &g->count) ||
+			    (g->version == VNFS_TRY_GROUP_V2 && g->count == NFS4_OP_GETATTR &&
+			     !xdr_bitmap4(xdrs, &g->request)))
 				return false;
 			break;
 		}
@@ -9118,11 +9126,30 @@ extern "C" {
 			if (g->status == NFS4_OK &&
 			    (!inline_xdr_u_int32_t(xdrs, &g->version) ||
 			     !inline_xdr_u_int32_t(xdrs, &g->step) ||
-			     !xdr_nfsstat4(xdrs, &g->inner) ||
-			     !xdr_nfsstat4(xdrs, &g->cleanup) ||
+			     !xdr_nfsstat4(xdrs, &g->inner)))
+				return false;
+			if (g->status != NFS4_OK)
+				break;
+			if (g->version == VNFS_TRY_GROUP_V2) {
+				if (!inline_xdr_u_int32_t(xdrs, &g->recipe))
+					return false;
+				if (g->inner != NFS4_OK || !g->recipe)
+					break;
+				if (g->recipe == NFS4_OP_GETATTR) {
+					if (!xdr_bitmap4(xdrs, &g->returned))
+						return false;
+				} else if (g->recipe != NFS4_OP_READLINK) {
+					return false;
+				}
+				if (!inline_xdr_bytes(xdrs, (char **)&g->payload.attrlist4_val,
+						      &g->payload.attrlist4_len, VNFS_TRY_META_MAX))
+					return false;
+				break;
+			}
+			if (!xdr_nfsstat4(xdrs, &g->cleanup) ||
 			     !xdr_nfs_fh4(xdrs, &g->retained) ||
 			     !xdr_stateid4(xdrs, &g->state) ||
-			     !xdr_READ4resok(xdrs, &g->read)))
+			     !xdr_READ4resok(xdrs, &g->read))
 				return false;
 			break;
 		}

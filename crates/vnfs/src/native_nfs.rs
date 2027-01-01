@@ -302,7 +302,7 @@ impl NfsBuilder {
         self
     }
 
-    /// Require private NFSv4.2 TRY_GROUP v1 for independent whole-file reads.
+    /// Require TRY_GROUP v1 for reads and use v2 for metadata when supported.
     /// Only enable on explicitly configured test servers.
     pub fn experimental_try_group(mut self, enabled: bool) -> Self {
         self.inner = self.inner.experimental_try_group(enabled);

@@ -1107,13 +1107,23 @@ impl Compound {
     pub(crate) fn try_group(&mut self, root: &[u8], path: &[u8], count: u32) {
         self.cache_reply = true;
         self.opens |= count != 0;
+        self.group(root, path, VNFS_TRY_GROUP_V1, count, &[]);
+    }
+
+    pub(crate) fn metadata_group(&mut self, path: &[u8], recipe: u32, attrs: &[u32]) {
+        self.cache_reply = true;
+        self.group(&[], path, VNFS_TRY_GROUP_V2, recipe, attrs);
+    }
+
+    fn group(&mut self, root: &[u8], path: &[u8], version: u32, count: u32, attrs: &[u32]) {
         let (nfs_fh4_val, nfs_fh4_len) = self.keep(root);
         let (utf8string_val, utf8string_len) = self.keep_name(path);
         self.push(nfs_argop4 {
             argop: nfs_opnum4_NFS4_OP_TRY_GROUP,
             nfs_argop4_u: nfs_argop4__bindgen_ty_1 {
                 optry_group: TRY_GROUP4args {
-                    version: VNFS_TRY_GROUP_V1,
+                    version,
+                    request: Self::bitmap(attrs),
                     root: nfs_fh4 {
                         nfs_fh4_len,
                         nfs_fh4_val,
