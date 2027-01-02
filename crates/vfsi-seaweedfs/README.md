@@ -4,7 +4,7 @@ Read a batch of SeaweedFS files directly from Rust without mounting FUSE.
 The client looks up many paths in one filer RPC, then fetches data from
 volume servers concurrently. Results preserve input order, including duplicates.
 
-Add this experimental Linux backend with `cargo add vfsi-seaweedfs@0.1.2`.
+Add this experimental Linux backend with `cargo add vfsi-seaweedfs@0.1.3`.
 Reads use existing SeaweedFS APIs without an NFS gateway or server patch.
 Before enabling writes, check the [server requirements](#experimental-authenticated-writes).
 

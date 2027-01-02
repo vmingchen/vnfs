@@ -15,7 +15,7 @@ and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core
 ## Read two local files
 
 ```sh
-cargo add vfsi-uring@0.8.9
+cargo add vfsi-uring@0.8.10
 ```
 
 ```rust,no_run

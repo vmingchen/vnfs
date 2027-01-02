@@ -13,6 +13,16 @@ This project follows [Semantic Versioning](https://semver.org/) for the
   when cached fragments can be safely reused. Native persistent blockcache
   reads and writes the same backing files and JSON index as the Python engine.
 
+## 2027-01-02 — vnfs 0.0.61, VFSI 0.8.10, vfsi-cache 0.1.4, vfsi-seaweedfs 0.1.3, nfsv41-sys 0.1.33 and vfsi-c 0.3.45
+
+- Add opt-in TRY_GROUP support for independent reads and metadata lookups
+  on compatible NFSv4.2 servers. See [the wire contracts](docs/NFS_EXTENSIONS.md).
+- Share mount-root discovery, path mapping and command diagnostics across
+  application ports. Avoid a second lookup when indexing tree destinations.
+- Validate required metadata and name lengths before publishing C directory
+  snapshots. Initialize only active listing slots and retain C ABI v4.
+- Update the SMB backend for smb2 0.45.
+
 ## 2026-12-28 — vnfs 0.0.60, VFSI 0.8.9, vfsi-cache 0.1.3, vfsi-seaweedfs 0.1.2, nfsv41-sys 0.1.32 and vfsi-c 0.3.44
 
 - Bound traversal and file prefetch work, share backend selection across
