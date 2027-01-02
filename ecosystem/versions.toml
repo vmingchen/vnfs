@@ -38,7 +38,7 @@ vsmbfs = { version = "0.1.17", revision = "38db574dd4a16b5cde72966c3a8b460834ea6
 coreutils = "8674ead3bb44f9b66561d09fea60b6890c6a2718"
 findutils = "0f1247ae929829233fae6baec5d8d228cf09dce2"
 git = "d5a0e84c0f649a8d091f1bf38bc5b7ad0b66e2cd"
-rsync = "ff5e404a19a387ac51337ed1ed94cae036d4029b"
+rsync = "5ae230490aa07cc8458c5555ac6785e83bc7ee99"
 
 [unreleased]
 python = ["vseaweedfs"]
